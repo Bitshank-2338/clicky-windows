@@ -18,7 +18,7 @@ import time
 from typing import Optional
 
 from PyQt6.QtWidgets import QWidget, QApplication
-from PyQt6.QtCore import Qt, QTimer, QPointF, QRectF
+from PyQt6.QtCore import Qt, QTimer, QPointF, QRectF, QPoint
 from PyQt6.QtGui import (
     QPainter, QColor, QPen, QBrush, QPainterPath, QCursor, QFont,
 )
@@ -229,6 +229,7 @@ class CursorOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self._covered_screen = None
         self._cover_all_monitors()
 
         # Seed position so we don't flash at (0, 0)
@@ -383,9 +384,30 @@ class CursorOverlay(QWidget):
     # ── Internal ──────────────────────────────────────────────────────────────
 
     def _cover_all_monitors(self):
-        geo = QApplication.primaryScreen().virtualGeometry()
-        for s in QApplication.screens():
-            geo = geo.united(s.geometry())
+        # Kept under its old name for callers; it now covers the monitor under
+        # the cursor (see _cover_screen_at for why not all of them).
+        self._covered_screen = None
+        self._cover_screen_at(QCursor.pos())
+
+    def _cover_screen_at(self, point: QPoint):
+        """Cover only the monitor containing `point`, moving when it changes.
+
+        One window stretched across every monitor breaks when the monitors use
+        different display scaling (e.g. a 150% laptop + a 100% external): a
+        window gets a single device-pixel ratio, so everything drawn on the
+        other monitor lands at the wrong place and the buddy drifts away from
+        the real cursor (by 1/3 of its distance from the screen origin at
+        150% vs 100%). A window that sits on one monitor at a time always has
+        that monitor's scaling. Painting already converts global coordinates
+        with self.x()/self.y(), so nothing else needs to know.
+        """
+        screen = QApplication.screenAt(point)
+        if screen is None:          # in a gap between monitors: stay put
+            screen = self._covered_screen or QApplication.primaryScreen()
+        if screen is self._covered_screen:
+            return
+        self._covered_screen = screen
+        geo = screen.geometry()
         # Leave a 2px gap at the bottom edge: a topmost window covering the
         # full screen suppresses Windows' auto-hide taskbar hover trigger
         # (GitHub issue #4). The buddy just never renders in those 2 rows.
@@ -406,6 +428,9 @@ class CursorOverlay(QWidget):
     def _tick(self):
         qp = QCursor.pos()
         real = QPointF(qp.x(), qp.y())
+        # Follow the buddy (not the mouse) across monitors, so a flight to an
+        # element on the other screen carries the window along with it.
+        self._cover_screen_at(self._display_pos.toPoint())
 
         # ── Pointing phase machine ──
         if self._flight_phase in (_PHASE_FLYING, _PHASE_RETURNING):

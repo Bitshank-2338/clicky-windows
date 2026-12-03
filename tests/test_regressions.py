@@ -118,3 +118,39 @@ def test_tray_preferences_use_per_user_store(monkeypatch):
     assert setting('RESPONSE_LANGUAGE') == setting('WHISPER_LANGUAGE') == 'hi'
     assert manager._stt is None
     manager.sig_error.emit.assert_not_called()
+
+
+def test_overlay_covers_one_monitor_and_follows_the_buddy(qt_app, monkeypatch):
+    # Issue #26: one overlay stretched across monitors with different scaling
+    # gets a single device-pixel ratio, so the buddy drifts from the cursor on
+    # the other monitor. The overlay must cover only the buddy's monitor.
+    from PyQt6.QtCore import QPoint, QPointF, QRect
+    from PyQt6.QtWidgets import QApplication
+    from ui import overlay
+
+    laptop = SimpleNamespace(geometry=lambda: QRect(0, 0, 1504, 1003))      # 150%
+    external = SimpleNamespace(geometry=lambda: QRect(158, -1080, 1920, 1080))  # 100%, above
+
+    def screen_at(point):
+        for screen in (laptop, external):
+            if screen.geometry().contains(point):
+                return screen
+        return None                                                        # gap between monitors
+
+    monkeypatch.setattr(QApplication, "screenAt", staticmethod(screen_at))
+    monkeypatch.setattr(overlay.QCursor, "pos", staticmethod(lambda: QPoint(700, 500)))
+    placed = []
+    monkeypatch.setattr(overlay.CursorOverlay, "setGeometry", lambda self, geo: placed.append(QRect(geo)))
+
+    buddy = overlay.CursorOverlay()
+    assert placed[-1] == QRect(0, 0, 1504, 1001)        # cursor's monitor only, minus the taskbar gap
+
+    buddy._display_pos = QPointF(1000, -500)             # e.g. mid-flight to the external monitor
+    buddy._tick()
+    assert placed[-1] == QRect(158, -1080, 1920, 1078)
+
+    moves = len(placed)
+    buddy._cover_screen_at(QPoint(50, -500))             # gap: stay where we are
+    buddy._cover_screen_at(QPoint(1000, -400))           # same monitor: no redundant move
+    assert len(placed) == moves
+    buddy.close()
