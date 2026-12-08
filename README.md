@@ -75,7 +75,7 @@ The blue triangle sits **35 px right / 25 px below** your real cursor. When you 
 
 ### 🌐 Web Search (Real-Time Data)
 - DuckDuckGo HTML scrape + concurrent page fetch — **no API key needed**
-- Optional Tavily upgrade for deeper results
+- Optional Tavily or Keenable upgrade for deeper results
 - Responses grounded in today's data with `[1]`, `[2]` citations
 - Always knows today's date — never gives stale answers
 
@@ -531,6 +531,7 @@ clicky-windows/
 | `ELEVENLABS_API_KEY` | — | ElevenLabs TTS |
 | `ELEVENLABS_VOICE_ID` | — | Your ElevenLabs voice clone ID |
 | `TAVILY_API_KEY` | — | Tavily search (upgrades DuckDuckGo) |
+| `KEENABLE_API_KEY` | — | Keenable search (upgrades DuckDuckGo; Tavily wins if both are set) |
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama server URL |
 | `OLLAMA_MODEL` | `qwen2.5vl:3b` | Legacy single-model fallback |
 | `OLLAMA_VISION_MODEL` | *(empty → `qwen2.5vl:3b`)* | Ollama model for screen-aware tasks (pointing, describe screen) |

@@ -8,7 +8,9 @@ Strategy (free path, no API key required):
   4. Assemble a compact, source-cited context block for the LLM.
 
 If TAVILY_API_KEY is set, Tavily's deep-search is used instead (higher
-signal-to-noise, faster, cleaner summaries).
+signal-to-noise, faster, cleaner summaries). If only KEENABLE_API_KEY is
+set, Keenable search replaces the DuckDuckGo step and the same page fetch
+runs on its result URLs. Any failure falls back to the free path.
 """
 
 from __future__ import annotations
@@ -42,9 +44,17 @@ async def search(query: str, max_results: int = MAX_PAGES) -> str:
     if not query:
         return ""
 
-    if cfg.search_provider() == "tavily":
+    provider = cfg.search_provider()
+    if provider == "tavily":
         try:
             return await _tavily(query, max_results)
+        except Exception:
+            pass  # fall through to free path
+    elif provider == "keenable":
+        try:
+            result = await _keenable(query, max_results)
+            if result:
+                return result
         except Exception:
             pass  # fall through to free path
 
@@ -89,6 +99,51 @@ async def _tavily(query: str, max_results: int) -> str:
         body = (result.get("raw_content") or result.get("content") or "").strip()
         body = body[:PAGE_CHAR_BUDGET]
         parts.append(f"[{i}] {title} — {url_str}\n{body}")
+
+    return _truncate("\n\n".join(parts), OVERALL_CHAR_BUDGET)
+
+
+# ── Keenable (optional path) ──────────────────────────────────────────────────
+
+KEENABLE_SEARCH_URL = "https://api.keenable.ai/v1/search"
+
+
+async def _keenable(query: str, max_results: int) -> str:
+    """Keenable search for the URLs, then the same page fetch as the free path.
+
+    Falls back to the result snippet when a page can't be fetched.
+    """
+    async with httpx.AsyncClient(
+        timeout=FETCH_TIMEOUT,
+        headers={"User-Agent": USER_AGENT},
+        follow_redirects=True,
+    ) as client:
+        r = await client.post(
+            KEENABLE_SEARCH_URL,
+            json={"query": query, "max_results": max_results},
+            headers={"X-API-Key": cfg.keenable_api_key or ""},
+            timeout=12,
+        )
+        r.raise_for_status()
+        hits = [
+            h for h in (r.json().get("results") or [])
+            if isinstance(h, dict) and h.get("url")
+        ][:max_results]
+        if not hits:
+            return ""
+        pages = await asyncio.gather(
+            *[_fetch_text(client, h["url"]) for h in hits],
+            return_exceptions=True,
+        )
+
+    parts: list[str] = []
+    for i, (hit, page) in enumerate(zip(hits, pages), 1):
+        body = "" if isinstance(page, Exception) else (page or "")
+        body = (body.strip() or (hit.get("snippet") or "").strip())[:PAGE_CHAR_BUDGET]
+        if not body:
+            continue
+        title = (hit.get("title") or "").strip()
+        parts.append(f"[{i}] {title} — {hit['url']}\n{body}")
 
     return _truncate("\n\n".join(parts), OVERALL_CHAR_BUDGET)
 

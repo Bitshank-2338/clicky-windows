@@ -44,6 +44,9 @@ PROVIDERS = [
     ("TAVILY_API_KEY",     "Tavily — web search (optional)",
      "https://app.tavily.com/home",
      "Better search results than the free DuckDuckGo fallback."),
+    ("KEENABLE_API_KEY",   "Keenable — web search (optional)",
+     "https://keenable.ai",
+     "Search index instead of scraping DuckDuckGo. Queries are logged by Keenable."),
 ]
 
 # Adding one of these keys should also make Clicky start using that provider.
