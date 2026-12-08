@@ -188,6 +188,7 @@ class Config:
 
     # Search
     tavily_api_key: Optional[str] = field(default_factory=lambda: os.getenv("TAVILY_API_KEY") or None)
+    keenable_api_key: Optional[str] = field(default_factory=lambda: os.getenv("KEENABLE_API_KEY") or None)
 
     # App
     # Push-to-talk. Two-key modifier combo — no clash with app shortcuts and
@@ -282,6 +283,7 @@ class Config:
         "ELEVENLABS_API_KEY": ("elevenlabs_api_key", "ElevenLabs (voice)"),
         "DEEPGRAM_API_KEY":   ("deepgram_api_key",   "Deepgram (speech-to-text)"),
         "TAVILY_API_KEY":     ("tavily_api_key",     "Tavily (web search)"),
+        "KEENABLE_API_KEY":   ("keenable_api_key",   "Keenable (web search)"),
     }
 
     @staticmethod
@@ -357,6 +359,8 @@ class Config:
     def search_provider(self) -> str:
         if self.tavily_api_key:
             return "tavily"
+        if self.keenable_api_key:
+            return "keenable"
         return "duckduckgo"
 
     def describe(self) -> dict:
