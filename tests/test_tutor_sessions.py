@@ -238,6 +238,10 @@ def test_new_user_turn_preserves_pending_review_and_quiz_question():
 
 def test_guided_next_uses_fresh_screen_capture(monkeypatch):
     from ai.base_provider import Message
+    # A clean Windows install defaults to Ollama without a model catalogue.
+    # Make this fake provider explicitly vision-capable on every machine.
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(manager_module.cfg, "llm_provider", lambda: "ollama")
     monkeypatch.setattr(manager_module, "active_window_title", lambda: "Editor")
     monkeypatch.setattr(manager_module, "app_key", lambda *_args, **_kwargs: "editor")
     monkeypatch.setattr(manager_module.skills_pkg, "match", lambda *_args: None)
@@ -255,6 +259,7 @@ def test_guided_next_uses_fresh_screen_capture(monkeypatch):
 
     monkeypatch.setattr(manager_module, "capture_all_screens", capture)
     provider = Provider([["Next step based on what is currently visible."]])
+    provider.supports_images = AsyncMock(return_value=True)
     manager = SimpleNamespace(
         _current_task=None, _cancel_flag=False, _state=AppState.IDLE,
         _MAX_COMMAND_SECONDS=2.5, _guided=True, _guided_target=None,
