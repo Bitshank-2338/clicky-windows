@@ -53,7 +53,7 @@ class AmbientListener:
     def __init__(
         self,
         on_level: Callable[[float], None],
-        on_wake: Callable[[], None],
+        on_wake: Callable[[bytes], None],
         device: Optional[int] = None,
         ambient: bool = True,
         identity=None,
@@ -136,7 +136,7 @@ class AmbientListener:
                 pass
             self._stream = None
 
-    def start_recording(self) -> None:
+    def start_recording(self, initial_pcm: bytes = b"") -> None:
         """Switch to RECORDING mode; all audio buffered for STT.
 
         Opens the microphone first when running in hotkey mode. Raises if the
@@ -144,6 +144,10 @@ class AmbientListener:
         than silently recording nothing.
         """
         self._rec_buffer = []
+        if initial_pcm:
+            self._rec_buffer.append(initial_pcm)
+            if self.on_recorded_pcm:
+                self.on_recorded_pcm(initial_pcm)
         self._mode = Mode.RECORDING
         if not self._running:
             self._running = True
@@ -156,6 +160,18 @@ class AmbientListener:
 
     def stop_recording(self) -> bytes:
         """Return buffered PCM16 bytes and resume standby."""
+        stream = self._stream
+        if stream:
+            from audio.devices import flush_input_stream
+            try:
+                flush_input_stream(stream)
+            except Exception:
+                self._mode = Mode.STANDBY
+                self._rec_buffer = []
+                self._reset_segment()
+                self._close_stream()
+                self._running = False
+                raise
         pcm = b"".join(self._rec_buffer)
         self._rec_buffer = []
         self._mode = Mode.STANDBY
@@ -164,6 +180,13 @@ class AmbientListener:
         # nothing is being captured between questions.
         if not self._ambient:
             self._close_stream()
+        elif stream:
+            try:
+                stream.start()
+            except Exception:
+                self._close_stream()
+                self._running = False
+                self.last_warning = 'The microphone could not resume listening after recording. Check the selected input device.'
         return pcm
 
     def set_wake_word_enabled(self, enabled: bool):
@@ -275,7 +298,7 @@ class AmbientListener:
             if not text:
                 return
             if any(w in text for w in WAKE_WORDS):
-                self._on_wake()
+                self._on_wake(pcm)
         except Exception:
             pass
         finally:

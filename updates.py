@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 import httpx
 from storage import data_dir
 
-VERSION='1.6.0-preview'
+VERSION='1.7.3'
 REPOSITORY='Bitshank-2338/clicky-windows'
 
 

@@ -97,14 +97,33 @@ class MCPConnection:
         return value.get('result')
 
     async def connect(self):
-        result = await self.request('initialize',{'protocolVersion':'2025-06-18','capabilities':{},'clientInfo':{'name':'Clicky Windows','version':'1.6.0'}})
+        from updates import VERSION
+        result = await self.request('initialize',{'protocolVersion':'2025-06-18','capabilities':{},'clientInfo':{'name':'Clicky Windows','version':VERSION}})
         if not isinstance(result,dict) or result.get('protocolVersion') != '2025-06-18':
             raise ValueError('Connector does not support MCP 2025-06-18 Streamable HTTP')
         await self.request('notifications/initialized',notification=True)
-        result = await self.request('tools/list')
-        self.tools = result.get('tools',[])
-        if not isinstance(self.tools,list) or len(self.tools)>500:
-            raise ValueError('Connector tool catalog is invalid or too large')
+        tools, seen, cursor = [], set(), None
+        while True:
+            result = await self.request('tools/list', {'cursor': cursor} if cursor else None)
+            if not isinstance(result, dict) or not isinstance(result.get('tools'), list):
+                raise ValueError('Connector tool catalog is invalid')
+            for tool in result['tools']:
+                if (not isinstance(tool, dict) or not isinstance(tool.get('name'), str)
+                        or not tool['name'].strip() or len(tool['name']) > 200
+                        or not isinstance(tool.get('inputSchema'), dict)
+                        or not isinstance(tool.get('description', ''), str)
+                        or any(row['name'] == tool['name'] for row in tools)):
+                    raise ValueError('Connector returned an invalid or duplicate tool')
+                tools.append(tool)
+            if len(tools) > 500:
+                raise ValueError('Connector tool catalog exceeds 500 tools')
+            cursor = result.get('nextCursor')
+            if cursor is None:
+                break
+            if not isinstance(cursor, str) or not cursor or len(cursor) > 2048 or cursor in seen or len(seen) >= 100:
+                raise ValueError('Connector returned an invalid pagination cursor')
+            seen.add(cursor)
+        self.tools = tools
         return self.tools
 
     async def call(self,name,arguments):

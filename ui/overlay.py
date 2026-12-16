@@ -18,7 +18,7 @@ import time
 from typing import Optional
 
 from PyQt6.QtWidgets import QWidget, QApplication
-from PyQt6.QtCore import Qt, QTimer, QPointF, QRectF
+from PyQt6.QtCore import Qt, QTimer, QPointF, QRectF, QObject, QEvent, pyqtSignal
 from PyQt6.QtGui import (
     QPainter, QColor, QPen, QBrush, QPainterPath, QCursor, QFont,
 )
@@ -64,6 +64,65 @@ SHAPE_DRAW_MAX_S    = 2.2
 SHAPE_GAP_SECONDS   = 0.28
 
 _TEXT_SIZES = {"s": 12, "m": 17, "l": 26}
+_DRAW_KINDS = {"line", "arrow", "poly", "rect", "circle", "underline", "angle", "text"}
+
+
+def _validated_shape(shape):
+    """Reject malformed annotations before they enter the animation queue."""
+    if not isinstance(shape, dict) or not isinstance(shape.get("kind"), str) or shape["kind"] not in _DRAW_KINDS:
+        return None
+    kind = shape["kind"]
+    allowed = {
+        "line": {"pts"}, "arrow": {"pts"}, "poly": {"pts"},
+        "rect": {"x1", "y1", "x2", "y2"},
+        "circle": {"x", "y", "r", "label"},
+        "underline": {"x", "y", "w"},
+        "angle": {"x", "y", "s", "rot"},
+        "text": {"x", "y", "text", "size"},
+    }[kind] | {"kind", "color", "ttl"}
+    if set(shape) - allowed:
+        return None
+    clean = dict(shape)
+    try:
+        if kind in {"line", "arrow", "poly"}:
+            pts = clean.get("pts")
+            minimum = 3 if kind == "poly" else 2
+            if not isinstance(pts, (list, tuple)) or not minimum <= len(pts) <= 100:
+                return None
+            for point in pts:
+                if (not isinstance(point, (list, tuple)) or len(point) != 2
+                        or any(type(n) not in (int, float) or not math.isfinite(n) or abs(n) > 100000 for n in point)):
+                    return None
+            clean["pts"] = [tuple(point) for point in pts]
+        else:
+            required = {"rect": ("x1", "y1", "x2", "y2"), "circle": ("x", "y", "r"),
+                        "underline": ("x", "y", "w"), "angle": ("x", "y"), "text": ("x", "y")}[kind]
+            if any(key not in clean for key in required):
+                return None
+            for key in required:
+                number = clean[key]
+                if type(number) not in (int, float) or not math.isfinite(number) or abs(number) > 100000:
+                    return None
+        for key in ({"r"} if kind == "circle" else {"w"} if kind == "underline" else {"s"} if kind == "angle" else set()):
+            if key in clean and (type(clean[key]) not in (int, float) or not math.isfinite(clean[key]) or clean[key] <= 0):
+                return None
+        if kind == "angle" and "rot" in clean and (type(clean["rot"]) not in (int, float) or not math.isfinite(clean["rot"])):
+            return None
+        if kind == "text" or kind == "circle" and "label" in clean:
+            key = "text" if kind == "text" else "label"
+            value = clean.get(key)
+            if not isinstance(value, str) or len(value) > 500 or (kind == "text" and not value.strip()):
+                return None
+        if kind == "text" and clean.get("size", "m") not in _TEXT_SIZES:
+            return None
+        if clean.get("color", "blue") not in ANNOT_COLORS:
+            return None
+        ttl = clean.get("ttl")
+        if ttl is not None and (type(ttl) not in (int, float) or not math.isfinite(ttl) or ttl <= 0):
+            return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return clean
 
 
 def _shape_path_pts(shape: dict):
@@ -170,10 +229,91 @@ _PHASE_DWELLING  = "dwelling"
 _PHASE_RETURNING = "returning"
 
 
-class CursorOverlay(QWidget):
+def _cursor_target(cursor, screen):
+    x, y = cursor.x() + OFFSET_X, cursor.y() + OFFSET_Y
+    if screen is not None:
+        bounds = screen.geometry()
+        margin = min(TRI_SIZE + 4, max(0, (bounds.width() - 1) / 2), max(0, (bounds.height() - 3) / 2))
+        left, right = bounds.left() + margin, bounds.right() - margin
+        top, bottom = bounds.top() + margin, bounds.bottom() - margin - 2
+        # Keep the buddy on the cursor's screen near borders and logical gaps.
+        if x > right:
+            x = cursor.x() - OFFSET_X
+        if y > bottom:
+            y = cursor.y() - OFFSET_Y
+        x, y = min(max(x, left), right), min(max(y, top), bottom)
+    return QPointF(x, y)
+
+
+class _ScreenOverlay(QWidget):
+    """A native window must stay on one screen to retain that screen's DPR."""
+
+    def __init__(self, owner, screen):
+        super().__init__()
+        self._owner = owner
+        self._capture_error = None
+        self._protecting = False
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint
+                            | Qt.WindowType.WindowStaysOnTopHint
+                            | Qt.WindowType.Tool
+                            | Qt.WindowType.WindowTransparentForInput)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.bind_screen(screen)
+
+    def bind_screen(self, screen):
+        self.setScreen(screen)
+        geometry = screen.geometry()
+        # Keep each screen's auto-hide taskbar activation edge uncovered (#4).
+        geometry.setBottom(geometry.bottom() - 2)
+        self.setGeometry(geometry)
+
+    def protect_capture(self):
+        if self._protecting:
+            return self._capture_error is None
+        self._protecting = True
+        try:
+            from screen.privacy import exclude_window
+            exclude_window(self)
+            self._capture_error = None
+        except OSError as exc:
+            self._capture_error = str(exc)
+            self.hide()
+        finally:
+            self._protecting = False
+        return self._capture_error is None
+
+    def event(self, event):
+        result = super().event(event)
+        if (event.type() == QEvent.Type.WinIdChange and hasattr(self, '_owner')
+                and self.effectiveWinId()):
+            # setScreen/DPI changes can recreate the HWND and clear affinity.
+            if not self.protect_capture() and self._owner._visible:
+                self._owner.sig_error.emit('Could not exclude Clicky overlay from capture: ' + self._capture_error)
+        return result
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        try:
+            self._owner._paint_frame(painter, self.geometry())
+        finally:
+            painter.end()
+
+
+class CursorOverlay(QObject):
+    sig_error = pyqtSignal(str)
 
     def __init__(self):
-        super().__init__()
+        super().__init__(QApplication.instance())
+        self._visible = False
+        self._closed = False
+        self._windows = {}
+        self._screen_connections = {}
+        self._follow_screen = None
+        self._layout = None
+        self._scene = None
+        self._scene_overlay_geometry = None
 
         # Spring follow state
         self._display_pos = QPointF(0, 0)
@@ -219,21 +359,15 @@ class CursorOverlay(QWidget):
         # Thinking spinner phase
         self._spin_phase: float = 0.0
 
-        # Transparent click-through, covers all monitors
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint
-            | Qt.WindowType.WindowStaysOnTopHint
-            | Qt.WindowType.Tool
-            | Qt.WindowType.WindowTransparentForInput
-        )
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self._cover_all_monitors()
+        app = QApplication.instance()
+        app.screenAdded.connect(self._sync_screens)
+        app.screenRemoved.connect(self._screen_removed)
+        app.aboutToQuit.connect(self.close)
+        self._sync_screens()
 
         # Seed position so we don't flash at (0, 0)
         qp = QCursor.pos()
-        self._display_pos = QPointF(qp.x() + OFFSET_X, qp.y() + OFFSET_Y)
+        self._display_pos = _cursor_target(qp, QApplication.screenAt(qp))
 
         # 60 FPS
         self._tick_timer = QTimer(self)
@@ -246,6 +380,41 @@ class CursorOverlay(QWidget):
         self._lock_timer.timeout.connect(self._release_lock)
 
     # ── Public API ────────────────────────────────────────────────────────────
+
+    @property
+    def windows(self):
+        return tuple(self._windows.values())
+
+    @property
+    def primary_window(self):
+        return self._windows.get(QApplication.primaryScreen())
+
+    def show(self):
+        self._visible = True
+        for window in self.windows:
+            self._show_window(window)
+
+    def hide(self):
+        self._visible = False
+        for window in self.windows:
+            window.hide()
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self.hide()
+        self._tick_timer.stop()
+        self._lock_timer.stop()
+        app = QApplication.instance()
+        app.screenAdded.disconnect(self._sync_screens)
+        app.screenRemoved.disconnect(self._screen_removed)
+        for screen in list(self._windows):
+            self._remove_screen(screen)
+
+    def update(self):
+        for window in self.windows:
+            window.update()
 
     def set_mode(self, mode: str):
         self._mode = mode
@@ -310,6 +479,9 @@ class CursorOverlay(QWidget):
         Shapes animate in arrival order: each waits for the previous stroke
         to finish, like a hand drawing on a board.
         """
+        shape = _validated_shape(shape)
+        if shape is None:
+            return False
         now = time.monotonic()
         start = max(now, self._draw_queue_end)
         shape = dict(shape)
@@ -322,6 +494,24 @@ class CursorOverlay(QWidget):
         shape.setdefault("ttl", None)
         self._draw_queue_end = start + dur + SHAPE_GAP_SECONDS
         self._annotations.append(shape)
+        for window in self.windows:
+            window.update()
+        return True
+
+    def show_scene(self, scene, screen=None):
+        """Draw a normalized teaching scene over one monitor, without a backdrop."""
+        from drawing import validate_scene
+        scene = validate_scene(scene)
+        screen = screen or QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
+        if screen is None:
+            return False
+        geometry = screen.geometry()
+        geometry.setBottom(geometry.bottom() - 2)
+        self._scene = scene
+        self._scene_overlay_geometry = geometry
+        for window in self.windows:
+            window.update()
+        return True
 
     # Legacy single-shape helpers (kept for compatibility with old signals)
     def add_arrow(self, x1, y1, x2, y2, ttl=None):
@@ -341,6 +531,10 @@ class CursorOverlay(QWidget):
         self._annotations = []
         self._draw_queue_end = 0.0
         self._last_tip = None
+        self._scene = None
+        self._scene_overlay_geometry = None
+        for window in self.windows:
+            window.update()
 
     def _active_stroke_tip(self):
         """Pen tip of the currently-animating shape, or None. The buddy
@@ -382,15 +576,51 @@ class CursorOverlay(QWidget):
 
     # ── Internal ──────────────────────────────────────────────────────────────
 
-    def _cover_all_monitors(self):
-        geo = QApplication.primaryScreen().virtualGeometry()
-        for s in QApplication.screens():
-            geo = geo.united(s.geometry())
-        # Leave a 2px gap at the bottom edge: a topmost window covering the
-        # full screen suppresses Windows' auto-hide taskbar hover trigger
-        # (GitHub issue #4). The buddy just never renders in those 2 rows.
-        geo.setBottom(geo.bottom() - 2)
-        self.setGeometry(geo)
+    def _show_window(self, window):
+        if window.protect_capture():
+            window.show()
+        else:
+            self.sig_error.emit('Could not exclude Clicky overlay from capture: ' + window._capture_error)
+
+    def _remove_screen(self, screen):
+        window = self._windows.pop(screen)
+        for signal in self._screen_connections.pop(screen):
+            try:
+                signal.disconnect(self._sync_screens)
+            except (TypeError, RuntimeError):
+                pass
+        window.close()
+        window.deleteLater()
+
+    def _screen_removed(self, screen):
+        self._sync_screens(removed=screen)
+
+    def _sync_screens(self, _value=None, removed=None):
+        if self._closed:
+            return
+        screens = [s for s in QApplication.screens() if s is not removed]
+        layout = tuple((s, s.geometry().getRect(), s.devicePixelRatio()) for s in screens)
+        if self._layout is not None and layout != self._layout:
+            # Old targets and ink refer to the previous screen coordinate map.
+            self._release_lock()
+            self.clear_annotations()
+            self._follow_screen = None
+        self._layout = layout
+        for screen in list(self._windows):
+            if screen not in screens:
+                self._remove_screen(screen)
+        for screen in screens:
+            if screen not in self._windows:
+                self._windows[screen] = _ScreenOverlay(self, screen)
+                signals = (screen.geometryChanged, screen.logicalDotsPerInchChanged,
+                           screen.physicalDotsPerInchChanged)
+                for signal in signals:
+                    signal.connect(self._sync_screens)
+                self._screen_connections[screen] = signals
+            else:
+                self._windows[screen].bind_screen(screen)
+            if self._visible:
+                self._show_window(self._windows[screen])
 
     def _release_lock(self):
         self._locked_pos = None
@@ -405,7 +635,8 @@ class CursorOverlay(QWidget):
 
     def _tick(self):
         qp = QCursor.pos()
-        real = QPointF(qp.x(), qp.y())
+        screen = QApplication.screenAt(qp)
+        cursor_target = _cursor_target(qp, screen)
 
         # ── Pointing phase machine ──
         if self._flight_phase in (_PHASE_FLYING, _PHASE_RETURNING):
@@ -458,7 +689,6 @@ class CursorOverlay(QWidget):
             # Stay planted on the element
             self._display_pos = QPointF(self._locked_pos.x(), self._locked_pos.y())
             if time.monotonic() >= self._dwell_until:
-                cursor_target = QPointF(real.x() + OFFSET_X, real.y() + OFFSET_Y)
                 self._begin_flight(self._display_pos, cursor_target, _PHASE_RETURNING)
                 # Fade bubble out during return
                 self._bubble_alpha = 0.0
@@ -488,7 +718,13 @@ class CursorOverlay(QWidget):
             return
 
         # ── Normal cursor-follow spring ──
-        target = QPointF(real.x() + OFFSET_X, real.y() + OFFSET_Y)
+        target = cursor_target
+        if screen is not self._follow_screen:
+            # Mixed-DPI screen geometries can have gaps: don't spring through
+            # an unpaintable gap when the cursor crosses to another monitor.
+            self._follow_screen = screen
+            self._display_pos = QPointF(target)
+            self._vel = QPointF(0, 0)
         stiffness, damping = 0.28, 0.62
 
         # Spring
@@ -509,9 +745,19 @@ class CursorOverlay(QWidget):
 
     # ── Painting ──────────────────────────────────────────────────────────────
 
-    def paintEvent(self, event):
-        p = QPainter(self)
+    def _paint_frame(self, p, geometry):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.save()
+        p.translate(-geometry.x(), -geometry.y())
+
+        if self._scene is not None and geometry == self._scene_overlay_geometry:
+            from ui.scene_renderer import paint_scene, scene_viewport
+            p.save()
+            left, top, scale = scene_viewport(geometry.width(), geometry.height())
+            p.translate(geometry.x() + left, geometry.y() + top)
+            p.scale(scale, scale)
+            paint_scene(p, self._scene)
+            p.restore()
 
         # Ring goes UNDER the buddy
         if self._ring is not None and self._flight_phase in (
@@ -523,8 +769,8 @@ class CursorOverlay(QWidget):
         if self._annotations:
             self._draw_annotations(p)
 
-        cx = self._display_pos.x() - self.x()
-        cy = self._display_pos.y() - self.y()
+        cx = self._display_pos.x()
+        cy = self._display_pos.y()
 
         if self._mode == MODE_LISTENING:
             self._draw_waveform(p, cx, cy)
@@ -537,7 +783,7 @@ class CursorOverlay(QWidget):
         if self._locked_pos is not None and self._bubble_text:
             self._draw_bubble(p, cx, cy, self._bubble_text)
 
-        p.end()
+        p.restore()
 
     def _draw_annotations(self, p):
         """Render teaching shapes with progressive draw-in animation.
@@ -606,7 +852,7 @@ class CursorOverlay(QWidget):
 
     def _paint_stroke_path(self, p, pts, closed, u, col, arrow=False, width=4.0):
         """Draw the first u-fraction of a polyline (progressive stroke)."""
-        pts = [(x - self.x(), y - self.y()) for (x, y) in pts]
+        pts = list(pts)
         drawn = _partial_pts(pts, closed, u)
         if len(drawn) < 2:
             return
@@ -632,8 +878,8 @@ class CursorOverlay(QWidget):
                     p.drawLine(QPointF(x2, y2), QPointF(ax, ay))
 
     def _paint_circle(self, p, ann, u, col, alpha):
-        x = ann["x"] - self.x()
-        y = ann["y"] - self.y()
+        x = ann["x"]
+        y = ann["y"]
         r = ann["r"]
         rect = QRectF(x - r, y - r, 2 * r, 2 * r)
         p.setBrush(Qt.BrushStyle.NoBrush)
@@ -664,8 +910,8 @@ class CursorOverlay(QWidget):
         self._paint_stroke_path(p, [p1, p2, p3], False, u, col, width=3.0)
 
     def _paint_text(self, p, ann, u, col, alpha):
-        x = ann["x"] - self.x()
-        y = ann["y"] - self.y()
+        x = ann["x"]
+        y = ann["y"]
         pt_size = _TEXT_SIZES.get(ann.get("size", "m"), 17)
         font = QFont("Segoe UI", pt_size, QFont.Weight.Bold)
         p.setFont(font)
@@ -689,8 +935,6 @@ class CursorOverlay(QWidget):
     def _draw_ring(self, p):
         """Pulsing blue ring around the detected UI element."""
         rx, ry, base_r = self._ring
-        rx -= self.x()
-        ry -= self.y()
         pulse = (math.sin(self._ring_phase) + 1) / 2   # 0..1
         r = base_r + pulse * 6
         # Outer halo

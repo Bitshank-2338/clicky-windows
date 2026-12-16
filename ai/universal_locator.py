@@ -235,6 +235,8 @@ async def detect_element_universal(
     physical_left: int = 0,
     physical_top: int = 0,
     dpi_scale: float = 1.0,
+    logical_left: int | None = None,
+    logical_top: int | None = None,
 ) -> Optional[Detected]:
     """Locate the UI element matching `user_question` using ANY vision LLM.
 
@@ -250,6 +252,10 @@ async def detect_element_universal(
         physical_width = original_width
     if physical_height is None:
         physical_height = original_height
+    if logical_left is None:
+        logical_left = physical_left
+    if logical_top is None:
+        logical_top = physical_top
 
     # Scale factor: from infer-image px → original JPEG px → physical px
     scale_w = MAX_INFERENCE_WIDTH / fw if fw > MAX_INFERENCE_WIDTH else 1.0
@@ -317,19 +323,16 @@ async def detect_element_universal(
         infer_y = crop_top  + (s2_row + 0.5) * s2_cell_h
 
     # ── Coord transform: infer-img → physical px → logical Qt px ───────
-    # infer_img → original JPEG (× 1/scale_w), then JPEG → physical px
-    # (already accounted for in physical_width/original_width).
+    # infer_img → original JPEG (× 1/scale_w), JPEG → physical px, then
+    # physical-local pixels → this monitor's logical origin and DPI scale.
     jpeg_x = infer_x / scale_w
     jpeg_y = infer_y / scale_w
 
     px = jpeg_x / original_width  * physical_width
     py = jpeg_y / original_height * physical_height
 
-    vx = px + physical_left
-    vy = py + physical_top
-
     s = dpi_scale if dpi_scale > 0 else 1.0
-    lx = int(round(physical_left + px / s))
-    ly = int(round(physical_top + py / s))
+    lx = int(round(logical_left + px / s))
+    ly = int(round(logical_top + py / s))
 
     return Detected(x=lx, y=ly, screen_index=screen_index)

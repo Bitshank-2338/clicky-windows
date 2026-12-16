@@ -47,7 +47,6 @@ COPILOT_MODELS_URL = "https://api.githubcopilot.com/models"
 
 # Fallback used only if the live /models endpoint is unreachable AND the local
 # cache is empty. Real list is fetched from GitHub on first run + every login.
-FALLBACK_MODEL = "gpt-4o-mini"
 MAX_TOKENS = 1024
 
 # Cache TTL — refetch /models if cache is older than this.
@@ -61,14 +60,23 @@ USER_AGENT     = "GitHubCopilotChat/0.23.1"
 
 
 def _data_dir() -> Path:
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    d = Path(base) / "Clicky"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    from storage import data_dir
+    return data_dir()
 
 
 def _token_path() -> Path:
+    """Legacy plaintext token path. Retained only for one-time migration."""
     return _data_dir() / "github_token.json"
+
+
+_TOKEN_CREDENTIAL = "GITHUB_COPILOT_TOKEN"
+
+
+def _save_github_token(token: str) -> None:
+    """Persist a Copilot OAuth token with the same DPAPI store as API keys."""
+    from storage import set_credential
+    set_credential(_TOKEN_CREDENTIAL, token)
+    _token_path().unlink(missing_ok=True)
 
 
 def _models_cache_path() -> Path:
@@ -163,9 +171,9 @@ async def device_login(open_browser: bool = True,
             body = r.json()
             if "access_token" in body:
                 token = body["access_token"]
-                _token_path().write_text(json.dumps({"access_token": token}))
+                _save_github_token(token)
                 _log_login(f"✅ Signed in after {poll_count} polls. Token saved.")
-                print("✅  Signed in. Token saved to", _token_path())
+                print("✅  Signed in. Token saved in Windows-protected storage.")
                 # Return right away. The model list is fetched (and every model
                 # probed) by the caller in the background: doing it here kept the
                 # panel on "Waiting for authorization" for the whole probe, and the
@@ -189,17 +197,48 @@ async def device_login(open_browser: bool = True,
 
 
 def load_github_token() -> Optional[str]:
+    from storage import credentials, set_credential
+    try:
+        saved = credentials()
+    except Exception as exc:
+        raise RuntimeError("Could not read protected GitHub Copilot credentials.") from exc
+    if _TOKEN_CREDENTIAL in saved:
+        return saved.get(_TOKEN_CREDENTIAL) or None
+
+    # Import an old plaintext token only after DPAPI has accepted the write.
     p = _token_path()
     if not p.exists():
         return None
     try:
-        return json.loads(p.read_text()).get("access_token")
+        token = json.loads(p.read_text(encoding="utf-8")).get("access_token")
     except Exception:
         return None
+    if not isinstance(token, str) or not token:
+        return None
+    try:
+        set_credential(_TOKEN_CREDENTIAL, token)
+    except Exception as exc:
+        raise RuntimeError(
+            "Could not protect the existing GitHub Copilot sign-in; the legacy file was retained."
+        ) from exc
+    p.unlink(missing_ok=True)
+    return token
 
 
 def is_authenticated() -> bool:
-    return load_github_token() is not None
+    try:
+        return load_github_token() is not None
+    except RuntimeError as exc:
+        _log_login(f"protected credential storage unavailable: {exc}")
+        return False
+
+
+def logout() -> None:
+    """Clear the protected token and any pre-migration plaintext copy."""
+    from storage import set_credential
+    set_credential(_TOKEN_CREDENTIAL, "")
+    for path in (_token_path(), _models_cache_path()):
+        path.unlink(missing_ok=True)
 
 
 # ─── Live model discovery ─────────────────────────────────────────────────────
@@ -316,6 +355,8 @@ def _normalise_model(m: dict) -> dict:
         "policy":      (policy.get("state") or "").lower(),
         "category":    m.get("model_picker_category") or "",
         "picker":      bool(m.get("model_picker_enabled", True)),
+        "endpoints":   list(m.get("supported_endpoints") or []),
+        "availability": "listed",
     }
 
 
@@ -331,6 +372,7 @@ def _usable_models(flat: list[dict]) -> list[dict]:
         m for m in flat
         if m["type"] == "chat"
         and m["policy"] != "disabled"
+        and (not m["endpoints"] or any("chat/completions" in e for e in m["endpoints"]))
         and not _is_internal_model(m["id"])
     ]
 
@@ -365,95 +407,24 @@ def _adapt_body(body: dict, error_text: str) -> bool:
     return False
 
 
-async def _model_answers(client: httpx.AsyncClient, token: str, model_id: str) -> bool:
-    """One tiny non-streaming call to see whether this model is really callable.
-
-    /models advertises far more than /chat/completions accepts — models can be
-    policy-enabled and list /chat/completions in `supported_endpoints` and
-    still 400 with `model_not_supported`. Asking the endpoint directly is the
-    only reliable signal, and it keeps working when GitHub reshuffles the
-    catalogue again.
-
-    The probe must not fail for the wrong reason: it used to send `max_tokens`,
-    which GPT-5-class models reject outright, so a perfectly callable model
-    would have been pruned for a parameter name. It now adapts like the real
-    request does.
-    """
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Editor-Version": EDITOR_VERSION,
-        "Editor-Plugin-Version": EDITOR_PLUGIN,
-        "Copilot-Integration-Id": "vscode-chat",
-        "Content-Type": "application/json",
-    }
-    body: dict = {
-        "model": model_id,
-        "messages": [{"role": "user", "content": "hi"}],
-        "stream": False,
-    }
-    body["max_completion_tokens" if _is_reasoning_id(model_id) else "max_tokens"] = 16
-    try:
-        for _ in range(3):
-            r = await client.post(COPILOT_CHAT_URL, json=body, headers=headers)
-            # 200 = usable. 402/429 = usable but quota/rate-limited right now,
-            # so keep it: the user can still pick it once quota resets.
-            if r.status_code in (200, 402, 429):
-                return True
-            # A reasoning model that spends the whole probe budget thinking
-            # answers 400 "...max_tokens or model output limit was reached".
-            # That proves the model exists and accepted the request.
-            if r.status_code == 400 and "output limit was reached" in r.text:
-                return True
-            if r.status_code == 400 and _adapt_body(body, r.text):
-                continue
-            return False
-        return False
-    except Exception:
-        return False
-
-
-async def _verify_models(candidates: list[dict]) -> list[dict]:
-    """Probe candidates concurrently, returning only the ones that answer."""
-    token = await fetch_copilot_token_only()
-    sem = asyncio.Semaphore(8)
-
-    async with httpx.AsyncClient(timeout=30) as client:
-        async def check(m: dict):
-            async with sem:
-                return m if await _model_answers(client, token, m["id"]) else None
-
-        results = await asyncio.gather(*(check(m) for m in candidates))
-
-    return [m for m in results if m is not None]
-
-
 async def refresh_models_to_cache(verify: bool = True) -> list[dict]:
-    """Fetch live + write to %LOCALAPPDATA%\\Clicky\\copilot_models.json."""
+    """Fetch the catalogue without generating billable completions.
+
+    `verify` remains accepted for older callers; per-seat callability is
+    confirmed only when the user makes an actual request.
+    """
     raw = await fetch_models_live()
     flat = [_normalise_model(m) for m in raw if m.get("id")]
     usable = _usable_models(flat)
 
     blocked: list[str] = []
-    if verify and usable:
-        verified = await _verify_models(usable)
-        # If every probe failed the network is probably down — trust the
-        # catalogue rather than caching nothing.
-        if verified:
-            ok = {m["id"] for m in verified}
-            # GitHub marks a model policy "enabled" even when the plan can't
-            # call it (a free Student seat reports newer models as enabled and
-            # then answers model_not_supported). Remember them so the UI can say
-            # so instead of leaving the user wondering where the models went.
-            blocked = [m["id"] for m in usable
-                       if m["id"] not in ok and m["policy"] == "enabled"]
-            usable = verified
 
     # Never cache an empty list — that's the state that made the panel look
     # like login had failed even though the token was saved.
     if not usable:
         blocked = len([m for m in flat if m["policy"] == "disabled"])
         raise RuntimeError(
-            "Signed in, but no Copilot chat models are callable on this seat"
+            "Signed in, but GitHub did not report any Copilot chat models for this seat"
             + (f" ({blocked} are turned off — enable them at "
                f"https://github.com/settings/copilot)." if blocked else ".")
         )
@@ -464,25 +435,12 @@ async def refresh_models_to_cache(verify: bool = True) -> list[dict]:
 
 
 def _fallback_models() -> list[dict]:
-    """Built-in list used until the first successful /models call.
-
-    These three have been callable on every Copilot tier for years and carry
-    no policy opt-in, so they're a safe floor when the live list is missing.
-    """
-    def _m(mid, label, vendor, vision, category):
-        return {"id": mid, "label": label, "vendor": vendor, "type": "chat",
-                "vision": vision, "streaming": True, "multiplier": None,
-                "is_premium": False, "policy": "", "category": category,
-                "picker": True}
-    return [
-        _m("gpt-4o-mini", "GPT-4o mini", "OpenAI", True,  "lightweight"),
-        _m("gpt-4o",      "GPT-4o",      "OpenAI", True,  "versatile"),
-        _m("gpt-4.1",     "GPT-4.1",     "OpenAI", True,  "versatile"),
-    ]
+    """No account-independent Copilot model can be claimed callable."""
+    return []
 
 
 def cached_models() -> list[dict]:
-    """Read the cached model list, or return the built-in fallback if missing.
+    """Read only the list returned for the signed-in Copilot seat.
 
     An empty cached list counts as missing — a stale empty cache is what made
     the model dropdown render blank after a successful sign-in.
@@ -497,6 +455,7 @@ def cached_models() -> list[dict]:
                     m.setdefault("policy", "")
                     m.setdefault("category", "")
                     m.setdefault("multiplier", None)
+                    m.setdefault("availability", "listed")
                 return models
         except Exception:
             pass
@@ -557,7 +516,10 @@ def pick_default_free_model() -> str:
     """Best low-cost model for Clicky — vision-capable and cheapest tier."""
     models = cached_models()
     if not models:
-        return FALLBACK_MODEL
+        raise RuntimeError(
+            "No Copilot model catalogue is available for this account. "
+            "Sign in and refresh Copilot models before sending a request."
+        )
     # Clicky sends screenshots, so vision beats cost.
     vision = [m for m in models if m["vision"]]
     pool = vision or models
@@ -775,7 +737,7 @@ if __name__ == "__main__":
         asyncio.run(device_login())
     elif cmd == "status":
         print("signed in" if is_authenticated() else "not signed in")
-        print("token file:", _token_path())
+        print("token storage: Windows-protected credentials")
         print("models cache:", _models_cache_path(),
               "(stale)" if cache_is_stale() else "(fresh)")
     elif cmd == "models":
@@ -791,9 +753,7 @@ if __name__ == "__main__":
             tag = "FREE" if m["multiplier"] == 0 else f"{m['multiplier']:g}×"
             print(f"  {m['id']:30s}  {tag}")
     elif cmd == "logout":
-        for p in (_token_path(), _models_cache_path()):
-            if p.exists():
-                p.unlink()
-                print(f"removed {p}")
+        logout()
+        print("Copilot sign-in removed from protected storage.")
     else:
         print("Usage: python -m ai.github_copilot_provider [login|status|models|refresh|logout]")

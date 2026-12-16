@@ -98,7 +98,7 @@ class WaveformWidget(QWidget):
 
 PROVIDER_LABELS = {
     "claude":  "Claude",
-    "openai":  "GPT-4o",
+    "openai":  "OpenAI",
     "gemini":  "Gemini",
     "copilot": "Copilot",
     "ollama":  f"Ollama ({cfg.ollama_model})",
@@ -119,12 +119,10 @@ def _copilot_model_choices() -> list[tuple[str, str]]:
             cached_models, sorted_model_ids, model_label,
         )
     except Exception:
-        return [("gpt-4o-mini", "gpt-4o-mini  (free)")]
+        return []
     out = []
     for mid in sorted_model_ids():
         out.append((mid, model_label(mid)))
-    if not out:
-        out.append(("gpt-4o-mini", "gpt-4o-mini  (free)"))
     return out
 
 
@@ -140,7 +138,8 @@ class ProviderBadge(QLabel):
         )
 
     def set_provider(self, provider: str):
-        self.setText(PROVIDER_LABELS.get(provider, provider))
+        custom = provider == "openai" and cfg.openai_base_url
+        self.setText("Custom" if custom else PROVIDER_LABELS.get(provider, provider))
 
 
 class CompanionPanel(QWidget):
@@ -152,11 +151,6 @@ class CompanionPanel(QWidget):
     on_ollama_refresh_requested = pyqtSignal()
     on_document_dropped      = pyqtSignal(str)
     on_text_submitted        = pyqtSignal(str)
-    on_stop_requested        = pyqtSignal()
-    on_settings_requested    = pyqtSignal()
-    on_new_chat              = pyqtSignal()
-    on_jobs_requested        = pyqtSignal()
-    on_sketch_requested      = pyqtSignal()
     _sig_copilot_code        = pyqtSignal(str, str)   # (user_code, verification_uri)
     _sig_copilot_error       = pyqtSignal(str)
     _sig_copilot_status      = pyqtSignal(str)        # sign-in progress / success message
@@ -274,25 +268,14 @@ class CompanionPanel(QWidget):
         self._composer.setMaxLength(12000)
         self._composer.returnPressed.connect(self._send_text)
         root.addWidget(self._composer)
-        actions = QHBoxLayout()
-        for label, handler in (("Send", self._send_text), ("Stop", self.on_stop_requested.emit),
-                               ("New", self.on_new_chat.emit), ("Settings", self.on_settings_requested.emit)):
-            button = QPushButton(label)
-            button.clicked.connect(handler)
-            actions.addWidget(button)
-        root.addLayout(actions)
-        work = QHBoxLayout()
-        for label, signal in (("Work & routines", self.on_jobs_requested), ("Sketch", self.on_sketch_requested)):
-            button = QPushButton(label)
-            button.clicked.connect(signal.emit)
-            work.addWidget(button)
-        root.addLayout(work)
 
         # Push-to-talk button
-        self._ptt_btn = QPushButton(f"Hold {_hotkey_label()} to speak")
+        self._ptt_btn = QPushButton(f"Hold to speak (or {_hotkey_label()})")
         self._ptt_btn.setObjectName("hotkey_btn")
         self._ptt_btn.setFont(FONT_LABEL)
         self._ptt_btn.setFixedHeight(44)
+        self._ptt_btn.pressed.connect(self.on_push_to_talk_pressed)
+        self._ptt_btn.released.connect(self.on_push_to_talk_released)
         root.addWidget(self._ptt_btn)
 
         # Footer: model selector + provider info
@@ -312,7 +295,7 @@ class CompanionPanel(QWidget):
         # Emit the model id (stored in userData), not the display label
         self._model_combo.currentIndexChanged.connect(
             lambda _idx: self.on_model_changed.emit(
-                self._model_combo.currentData() or self._model_combo.currentText()
+                self._model_combo.currentData() or ""
             )
         )
         footer.addWidget(lbl)
@@ -330,9 +313,20 @@ class CompanionPanel(QWidget):
         # Avoid firing on_model_changed while we rebuild
         self._model_combo.blockSignals(True)
         self._model_combo.clear()
+        self._model_combo.setPlaceholderText("No models — refresh or sign in")
         if provider == "copilot":
             for mid, label in _copilot_model_choices():
                 self._model_combo.addItem(label, userData=mid)
+        elif provider == "openai" and cfg.openai_base_url:
+            # A compatible server has a separate model namespace; never show
+            # direct OpenAI catalogue entries or query api.openai.com here.
+            model = cfg.openai_default_model.strip()
+            if model:
+                self._model_combo.addItem(model, userData=model)
+                self._model_combo.setToolTip("Configured custom-server model ID")
+            else:
+                self._model_combo.addItem("Set OPENAI_DEFAULT_MODEL for this server", userData="")
+                self._model_combo.setToolTip("Set the model ID supported by the configured OpenAI-compatible server.")
         elif provider in ("claude", "openai", "gemini"):
             try:
                 from ai.model_registry import cached_models
@@ -340,10 +334,14 @@ class CompanionPanel(QWidget):
                     label = m["id"]
                     if not m.get("vision"):
                         label += "  (no vision)"
+                    if m.get("availability") != "listed":
+                        label += "  (availability not checked)"
                     self._model_combo.addItem(label, userData=m["id"])
             except Exception:
-                self._model_combo.addItem("default", userData="default")
-        else:   # ollama
+                self._model_combo.setPlaceholderText("Refresh models to choose")
+        elif provider == "lmstudio":
+            self._model_combo.addItem(cfg.lmstudio_model or "Loaded model (LM Studio)", userData=cfg.lmstudio_model or "")
+        elif provider == "ollama":
             self._fill_ollama_models()
             # A pick made in the tray menu wins over what the dropdown held.
             previous = self._ollama_pick or previous
@@ -351,11 +349,12 @@ class CompanionPanel(QWidget):
             idx = self._model_combo.findData(previous)
             if idx >= 0:
                 self._model_combo.setCurrentIndex(idx)
+        if self._model_combo.count() and self._model_combo.currentIndex() < 0:
+            self._model_combo.setCurrentIndex(0)
         self._model_combo.blockSignals(False)
         # Fire once with the new default model id (NOT the display label) so
         # the manager picks it up — important when label != id.
-        if self._model_combo.count():
-            self.on_model_changed.emit(self._model_combo.currentData() or self._model_combo.currentText())
+        self.on_model_changed.emit(self._model_combo.currentData() or "")
 
     def _remember_ollama_pick(self):
         if cfg.llm_provider() == "ollama":
@@ -374,8 +373,11 @@ class CompanionPanel(QWidget):
             self._model_combo.addItem(f"{name}  (text only)", userData=name)
             shown.add(name)
         if wanted not in shown:
-            label = wanted if not shown else f"{wanted}  (not installed)"
-            self._model_combo.insertItem(0, label, userData=wanted)
+            self._model_combo.setToolTip("The configured model is not installed. Choose an installed model or pull one from the tray menu.")
+        else:
+            self._model_combo.setToolTip("")
+        if not shown:
+            self._model_combo.setPlaceholderText("No installed models — refresh or pull one")
         idx = self._model_combo.findData(wanted)
         if idx >= 0:
             self._model_combo.setCurrentIndex(idx)

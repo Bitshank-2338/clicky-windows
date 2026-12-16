@@ -9,12 +9,11 @@ the wrong button.
 
 This module uses a three-tier resolver, each tier much more accurate than the next:
 
-  Tier 1  Windows UI Automation (UIA)     ~5 ms     pixel-perfect
-          Walks the OS accessibility tree, finds elements by name/role.
-          Works in every standard UI: Chrome/Edge/Firefox, VS Code, IDEs,
-          Office, Electron apps, native Win32, WinUI/UWP, Settings, etc.
+Tier 1  Windows UI Automation (UIA)     fast      accessible control bounds
+          Walks the active window's bounded accessibility tree. Coverage and
+          geometry depend on the application exposing useful UI Automation data.
 
-  Tier 2  Offline OCR (RapidOCR/ONNX)     ~300 ms   text-perfect
+Tier 2  Offline OCR (RapidOCR/ONNX)     local     text-based estimate
           For canvas apps where UIA gives no tree: Figma, Photoshop, games,
           older Java/Swing UIs. Runs entirely on CPU, no API calls.
 
@@ -25,8 +24,9 @@ This module uses a three-tier resolver, each tier much more accurate than the ne
 Public API:
     find_target(query: str) -> Optional[Target]
 
-The caller (companion_manager) treats Target as opaque — it has .center_xy
-in LOGICAL screen pixels, ready to feed directly into the overlay pointer.
+The caller (companion_manager) treats Target as opaque — its coordinates are
+physical screen pixels. Callers that draw an overlay must convert for the
+target monitor's DPI and origin.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ log = logging.getLogger("clicky.pointer")
 
 @dataclass
 class Target:
-    """A pointing target with exact pixel coordinates in LOGICAL screen space."""
+    """A pointing estimate with coordinates in PHYSICAL screen pixels."""
     x: int                # center X
     y: int                # center Y
     bbox: Tuple[int, int, int, int]   # (left, top, right, bottom)
@@ -64,6 +64,7 @@ _INTERACTIVE_TYPES = {
     "RadioButton", "CheckBox", "ComboBox", "Edit", "Text",
     "Custom",  # often used by Electron / web apps
 }
+_VALUE_CONTROLS = {"EditControl", "DocumentControl", "PasswordBoxControl", "ComboBoxControl", "SpinnerControl"}
 
 
 def _normalize(s: str) -> str:
@@ -92,7 +93,7 @@ def _score_match(query: str, element_name: str, element_type: str) -> float:
         if q_words and n_words:
             overlap = len(q_words & n_words) / max(len(q_words), 1)
             score = overlap * 0.7
-    if element_type.removesuffix("Control") in _INTERACTIVE_TYPES:
+    if score and element_type.removesuffix("Control") in _INTERACTIVE_TYPES:
         score = min(1.0, score + 0.1)
     return score
 
@@ -118,26 +119,38 @@ def _scan_uia(query: str, min_score: float = 0.5, window_handle=None) -> Optiona
     try:
         # Get the focused (foreground) window — pointing is almost always
         # for the active app, and walking the whole desktop is slow.
-        root = auto.ControlFromHandle(window_handle) if window_handle else auto.GetForegroundControl()
-        if root is None:
-            root = auto.GetRootControl()
+        import desktop
+        active = desktop.foreground()
+        if window_handle is not None and int(window_handle) != int(active.get("hwnd") or 0):
+            return None
+        from tutor import is_sensitive_window
+        if is_sensitive_window(active.get("title", "")):
+            return None
+        root = auto.ControlFromHandle(active["hwnd"])
+        expected = (active.get("hwnd"), active.get("pid"))
     except Exception as e:
         log.debug("UIA root lookup failed: %s", e)
         return None
 
     best: Optional[Tuple[float, "auto.Control"]] = None
+    matches = []
     # Bounded walk — UIA trees can be huge in Chrome/Electron
     queue: List[Tuple["auto.Control", int]] = [(root, 0)]
     visited = 0
-    MAX_NODES = 3500
-    MAX_DEPTH = 40
+    MAX_NODES = 2500
+    MAX_DEPTH = 32
+    import time
+    deadline = time.monotonic() + 1.5
 
-    while queue and visited < MAX_NODES:
+    while queue and visited < MAX_NODES and time.monotonic() < deadline:
         node, depth = queue.pop(0)
         visited += 1
         try:
-            name = node.Name or ""
             ctrl_type = node.ControlTypeName or ""
+            if ctrl_type in _VALUE_CONTROLS:
+                name = getattr(node, "AutomationId", "") or ""
+            else:
+                name = node.Name or ""
             rect = node.BoundingRectangle  # mss/uia returns Rect
         except Exception:
             continue
@@ -145,7 +158,14 @@ def _scan_uia(query: str, min_score: float = 0.5, window_handle=None) -> Optiona
         if not rect or rect.width() <= 0 or rect.height() <= 0:
             pass
         else:
-            score = _score_match(query, name, ctrl_type)
+            try:
+                if (not node.IsEnabled or node.GetPropertyValue(30022)
+                        or node.GetPropertyValue(30019)):
+                    score = 0
+                else:
+                    score = _score_match(query, name, ctrl_type)
+            except Exception:
+                score = 0
             # Also try AutomationId and HelpText as backup match sources
             if score < 0.85:
                 try:
@@ -156,6 +176,8 @@ def _scan_uia(query: str, min_score: float = 0.5, window_handle=None) -> Optiona
                     pass
             if score >= min_score and (best is None or score > best[0]):
                 best = (score, node)
+            if score >= min_score:
+                matches.append((score, node))
 
         if depth < MAX_DEPTH:
             try:
@@ -168,16 +190,28 @@ def _scan_uia(query: str, min_score: float = 0.5, window_handle=None) -> Optiona
         log.debug("UIA: no match for %r (scanned %d nodes)", query, visited)
         return None
 
+    # Identically named visible controls cannot be safely disambiguated by text.
+    if len(matches) != 1:
+        log.info("UIA: refusing %d ambiguous matches for %r", len(matches), query)
+        return None
+    try:
+        now = desktop.foreground()
+        if (now.get("hwnd"), now.get("pid")) != expected or is_sensitive_window(now.get("title", "")):
+            return None
+    except Exception:
+        return None
     score, node = best
     r = node.BoundingRectangle
     cx = int((r.left + r.right) // 2)
     cy = int((r.top + r.bottom) // 2)
     log.info("UIA hit: %r -> %s [%s] @ (%d,%d) score=%.2f",
-             query, node.Name, node.ControlTypeName, cx, cy, score)
+             query, getattr(node, "AutomationId", "") if node.ControlTypeName in _VALUE_CONTROLS else node.Name,
+             node.ControlTypeName, cx, cy, score)
+    label = (getattr(node, "AutomationId", "") or "Editable field") if node.ControlTypeName in _VALUE_CONTROLS else (node.Name or node.ControlTypeName)
     return Target(
         x=cx, y=cy,
         bbox=(int(r.left), int(r.top), int(r.right), int(r.bottom)),
-        label=node.Name or node.ControlTypeName,
+        label=label,
         source="uia",
         confidence=score,
     )
@@ -293,6 +327,7 @@ def _find_via_vision(query: str, screenshot, llm_provider) -> Optional[Target]:
             physical_width=screenshot.physical_width, physical_height=screenshot.physical_height,
             physical_left=screenshot.physical_left, physical_top=screenshot.physical_top,
             dpi_scale=screenshot.dpi_scale,
+            logical_left=screenshot.logical_left, logical_top=screenshot.logical_top,
         ))
         if not coord:
             return None
@@ -337,8 +372,8 @@ def find_target(
         llm_provider: BaseLLMProvider instance — needed only for vision fallback.
         skip_*:       Force-skip a tier (for testing or perf-sensitive paths).
 
-    Returns:
-        Target with .center_xy in logical screen pixels, or None.
+        Returns:
+        Target with .center_xy in physical screen pixels, or None.
     """
     if not query or not query.strip():
         return None

@@ -80,7 +80,6 @@ class GlobalHotkeyMonitor:
         self._has_win = any(p in ("win", "windows", "cmd") for p in self._parts)
         self._modifier_only = all(p in _MOD_ALIASES for p in self._parts)
         self._hook_handle = None
-        self._key_handles = []
         # Canonical set of tokens the combo needs, and our own live key-state.
         # We track state from the raw event stream instead of is_pressed():
         # inside a hook callback the lib's state table may not include the
@@ -90,13 +89,26 @@ class GlobalHotkeyMonitor:
         self._down: set = set()
 
     def start(self):
-        if self._modifier_only:
-            # No terminal key — watch the global key stream and track state.
-            self._hook_handle = keyboard.hook(self._on_any_event)
-        else:
-            terminal = self._parts[-1]
-            self._key_handles = [keyboard.on_press_key(terminal, self._handle_press),
-                                 keyboard.on_release_key(terminal, self._handle_release)]
+        if self._hook_handle is not None:
+            return True
+        try:
+            if self._modifier_only:
+                handler = self._on_any_event
+            else:
+                # keyboard.hook_key shares a removal entry across callbacks on
+                # the same key. One owned hook avoids orphaning the release.
+                codes = set(keyboard.key_to_scan_codes(self._parts[-1]))
+                def handler(event):
+                    if event.scan_code in codes:
+                        if event.event_type == keyboard.KEY_DOWN:
+                            self._handle_press(event)
+                        else:
+                            self._handle_release(event)
+            self._hook_handle = keyboard.hook(handler)
+            return True
+        except Exception:
+            self.stop()
+            return False
 
     # ── Modifier-only mode ────────────────────────────────────────────────────
 
@@ -157,9 +169,13 @@ class GlobalHotkeyMonitor:
             except Exception:
                 pass
             self._hook_handle = None
-        for handle in self._key_handles:
-            keyboard.unhook(handle)
-        self._key_handles = []
+        self._down.clear()
+        if self._held:
+            self._held = False
+            try:
+                self._on_release()
+            except Exception:
+                pass
 
 
 class StopHotkey:
@@ -170,9 +186,25 @@ class StopHotkey:
     stealing Esc from other apps' UX.
     """
 
+    def start(self):
+        if self._handle is not None:
+            return True
+        try:
+            self._handle = keyboard.add_hotkey(self._key, self._on_stop, suppress=False)
+            return True
+        except Exception:
+            self._handle = None
+            return False
+
     def __init__(self, on_stop: Callable[[], None], key: str = "esc"):
         self._on_stop = on_stop
         self._key = key
+        self._handle = None
 
-    def start(self):
-        keyboard.add_hotkey(self._key, self._on_stop, suppress=False)
+    def stop(self):
+        if self._handle is not None:
+            try:
+                keyboard.remove_hotkey(self._handle)
+            except Exception:
+                pass
+            self._handle = None

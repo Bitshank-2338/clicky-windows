@@ -50,13 +50,58 @@ def test_start_failure_closes_stream_and_retries_native_stereo(microphones, monk
             if self.options['samplerate'] != 48000 or self.options['channels'] != 2:
                 raise OSError('unsupported format at stream start')
             right_only = np.column_stack([np.zeros(1440, dtype=np.int16), np.full(1440, 1000, dtype=np.int16)])
-            self.options['callback'](right_only, 1440, None, None)
+            for _ in range(40):
+                self.options['callback'](right_only, 1440, None, None)
         def close(self):self.closed = True
     monkeypatch.setattr(module.sd, 'InputStream', Stream)
     stream, info, _ = module.open_input_stream(lambda pcm, *args:received.append(pcm.copy()))
     assert all(item.closed for item in attempts[:-1]) and not stream.closed
     assert info['index'] == 2
-    assert received[0].shape == (480, 1) and np.all(received[0] == 1000)
+    converted = np.concatenate(received).ravel()
+    assert 40 * 480 - 300 <= len(converted) <= 40 * 480
+    assert np.allclose(converted[600:], 1000, atol=2)
+
+
+@pytest.mark.parametrize('rate', [44100, 48000])
+def test_stop_recording_flushes_native_rate_resampler_tail(rate, monkeypatch):
+    import audio.devices as devices
+    from audio.ambient_listener import AmbientListener
+    source = (np.sin(2 * np.pi * 440 * np.arange(rate // 4) / rate) * 12000).astype(np.int16)
+    chunks, offset = [], 0
+    for size in (137, 1111, 4000):
+        chunk = source[offset:offset + size]
+        offset += len(chunk)
+        chunks.append(chunk)
+    chunks.append(source[offset:])
+    levels = []
+    class Stream:
+        def __init__(self, **kwargs):
+            self.options = kwargs
+            self.active = False
+            self.closed = False
+            self.starts = 0
+        def start(self):
+            if self.options['samplerate'] != rate:
+                raise OSError('unsupported rate')
+            self.active = True
+            self.starts += 1
+            if self.starts == 1:
+                for chunk in chunks:
+                    self.options['callback'](chunk.reshape(-1, 1), len(chunk), None, None)
+        def stop(self): self.active = False
+        def close(self): self.closed = True
+    monkeypatch.setattr(devices, 'resolve_input', lambda *args: ({
+        'name': 'Native microphone', 'host_name': 'WASAPI', 'index': 0,
+        'default_samplerate': rate, 'max_input_channels': 1,
+    }, ''))
+    monkeypatch.setattr(devices.sd, 'InputStream', Stream)
+    listener = AmbientListener(levels.append, lambda _: None, ambient=True)
+    listener.start_recording()
+    result = np.frombuffer(listener.stop_recording(), dtype=np.int16)
+    assert len(result) == round(len(source) * 16000 / rate)
+    assert np.any(result)
+    assert levels and np.isfinite(levels).all()
+    listener.stop()
 
 
 def test_failed_listener_can_retry_and_stop_failure_still_closes(monkeypatch):
@@ -78,15 +123,17 @@ def test_failed_listener_can_retry_and_stop_failure_still_closes(monkeypatch):
     stream.close.assert_called_once()
 
 
-def test_quiet_microphone_is_normalized_before_gating():
-    from audio.capture import capture_problem, pcm16_to_wav
-    pcm = np.full(16000, 100, dtype=np.int16).tobytes()
-    assert not capture_problem(pcm)
+def test_quiet_speech_is_normalized_and_silence_is_not():
+    from audio.capture import capture_problem, normalize_audio, pcm16_to_wav
+    speech = (np.sin(2 * np.pi * 220 * np.arange(16000) / 16000) * 100).astype(np.int16).tobytes()
+    assert not capture_problem(speech)
     assert 'silence' in capture_problem(bytes(32000))
     assert 'No microphone audio' in capture_problem(b'')
-    with wave.open(io.BytesIO(pcm16_to_wav(pcm))) as audio:
+    normalized = np.frombuffer(normalize_audio(speech), dtype=np.int16)
+    assert np.max(np.abs(normalized)) > 100
+    with wave.open(io.BytesIO(pcm16_to_wav(speech))) as audio:
         decoded = np.frombuffer(audio.readframes(audio.getnframes()), dtype=np.int16)
-    assert np.max(np.abs(decoded)) > 100
+    assert np.max(np.abs(decoded)) > 0
 
 
 def test_ambient_toggle_can_recover_from_mic_open_error(monkeypatch):
@@ -107,6 +154,15 @@ def test_silent_capture_is_reported_without_transcription():
     asyncio.run(CompanionManager._end_capture_and_process(manager))
     assert 'silence' in manager.sig_error.emit.call_args.args[0]
     assert not manager._dictating and manager._current_task is None
+
+
+def test_silero_speech_presence_rejects_silence_and_seeded_noise():
+    from audio.capture import has_speech
+
+    noise = np.random.default_rng(17).normal(0, 0.01, 16000 * 2)
+    noise_pcm = (noise * 32767).astype(np.int16).tobytes()
+    assert not has_speech(bytes(16000 * 2))
+    assert not has_speech(noise_pcm)
 
 
 def test_edge_403_uses_local_voice_once_and_stops_it(monkeypatch):
@@ -136,8 +192,9 @@ def test_edge_403_uses_local_voice_once_and_stops_it(monkeypatch):
     Local.stop.assert_called_once()
 
 
-def test_capture_changes_state_before_slow_transcription():
+def test_capture_changes_state_before_slow_transcription(monkeypatch):
     from companion_manager import CompanionManager, AppState
+    monkeypatch.setattr("audio.capture.has_speech", lambda pcm: True)
     states = []
     class STT:
         async def transcribe(self, pcm):

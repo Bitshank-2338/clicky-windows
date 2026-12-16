@@ -64,6 +64,17 @@ STATE_TO_CURSOR_MODE = {
 }
 
 
+def _confirm_action(parent, title, text):
+    from PyQt6.QtWidgets import QMessageBox
+    box = QMessageBox(parent)
+    box.setWindowTitle(title)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(''.join(c if c.isprintable() or c == '\n' else f'\\u{ord(c):04x}' for c in text))
+    box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+    box.setDefaultButton(QMessageBox.StandardButton.No)
+    return box.exec() == QMessageBox.StandardButton.Yes
+
+
 def _copilot_login_flow(tray, panel, manager):
     """Run the GitHub device-flow login in a worker thread so the UI stays live."""
     import asyncio, threading
@@ -136,6 +147,18 @@ def _setup_logging():
         pass  # logging must never block startup
 
 
+def _acquire_instance():
+    from PyQt6.QtCore import QLockFile
+    from storage import data_dir
+    lock = QLockFile(str(data_dir() / "instance.lock"))
+    lock.setStaleLockTime(0)
+    if lock.tryLock(0):
+        return lock
+    if lock.error() != QLockFile.LockError.LockFailedError:
+        raise OSError("Clicky could not lock its data directory. Check its write permissions.")
+    return None
+
+
 def main():
     _setup_logging()
     QApplication.setHighDpiScaleFactorRoundingPolicy(
@@ -147,17 +170,25 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("Clicky")
     app.setApplicationDisplayName("Clicky - AI Companion")
-    from screen.capture import configure_displays
-    configure_displays(app.screens())
-    app.screenAdded.connect(lambda _screen: configure_displays(app.screens()))
-    app.screenRemoved.connect(lambda _screen: configure_displays(app.screens()))
-    for screen in app.screens():
-        screen.geometryChanged.connect(lambda _geometry: configure_displays(app.screens()))
+    try:
+        instance_lock = _acquire_instance()
+    except OSError as exc:
+        from PyQt6.QtWidgets import QMessageBox
+        QMessageBox.critical(None, "Clicky could not start", str(exc))
+        return
+    if instance_lock is None:
+        from PyQt6.QtWidgets import QMessageBox
+        QMessageBox.information(None, "Clicky is already running", "Open Clicky from its system tray icon.")
+        return
+    app.aboutToQuit.connect(instance_lock.unlock)
+    from screen.capture import DisplayWatcher
+    display_watcher = DisplayWatcher(app)
 
-    # ── Core components ───────────────────────────────────────────────────────
     manager = CompanionManager()
+    display_watcher.changed.connect(manager.display_configuration_changed)
     panel   = CompanionPanel()
     overlay = CursorOverlay()
+    overlay.sig_error.connect(manager.sig_error.emit)
     tray    = TrayManager()
     from PyQt6.QtCore import QTimer
     from desktop import foreground, restore
@@ -180,24 +211,21 @@ def main():
         from ui.drawing_board import DrawingBoard
         board = DrawingBoard(scene)
         board.question.connect(manager.submit_text)
-        board.narrate.connect(lambda text:manager._submit(manager._reply_local(text)))
-        manager.sig_caption.connect(board.set_caption)
+        board.narrate.connect(manager.speak_text)
+        board.draw_on_screen.connect(overlay.show_scene)
+        board.clear_screen_drawing.connect(overlay.clear_annotations)
         board.show()
         _boards.append(board)
         if len(_boards) > 4:
             old = _boards.pop(0)
-            manager.sig_caption.disconnect(old.set_caption)
             old.close()
             old.deleteLater()
     manager.sig_scene.connect(_show_scene)
     from drawing import example_scene
-    panel.on_sketch_requested.connect(lambda: _show_scene(example_scene()))
     from ui.jobs_window import JobsWindow
     work_window = JobsWindow()
-    panel.on_jobs_requested.connect(work_window.show)
     from ui.settings_window import SettingsWindow
     settings_window = SettingsWindow(manager)
-    panel.on_settings_requested.connect(settings_window.show)
     settings_window.show_sketch.connect(lambda: _show_scene(example_scene()))
     settings_window.show_work.connect(work_window.show)
     from ui.connections_window import ConnectionsWindow
@@ -205,9 +233,26 @@ def main():
     settings_window.open_connections.connect(connections_window.show)
     def _review_external(proposal):
         import json
-        from PyQt6.QtWidgets import QMessageBox
-        if QMessageBox.question(panel,"Review Clicky connected request",json.dumps(proposal,ensure_ascii=False,indent=2)[:10000]+"\n\nAllow this request? It may read or change data in your connected browser/app.",QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)==QMessageBox.StandardButton.Yes:
-            manager._submit(manager.run_external(proposal))
+        from PyQt6.QtWidgets import QMessageBox, QFileDialog
+        if not manager.external_is_current(proposal):
+            return
+        upload_paths = None
+        details = json.dumps(proposal, ensure_ascii=False, indent=2)[:10000]
+        if proposal.get('kind') == 'browser':
+            try:
+                details = manager._browser.describe_request(proposal['request'])
+            except ValueError as exc:
+                tray.show_notification('Read the browser page again', str(exc))
+                return
+        if proposal.get('kind') == 'browser' and proposal.get('request', {}).get('operation') == 'upload':
+            upload_paths, _ = QFileDialog.getOpenFileNames(panel, 'Choose files to upload')
+            if not upload_paths:
+                return
+            details += '\n\nFiles to upload:\n' + '\n'.join(upload_paths)
+        approved = _confirm_action(panel, 'Review Clicky connected request',
+            details + '\n\nAllow this request? It may read or change data in your connected browser/app.')
+        if approved and manager.external_is_current(proposal):
+            manager._submit(manager.run_external(proposal, upload_paths=upload_paths))
     manager.sig_external_request.connect(_review_external)
     manager.sig_external_result.connect(connections_window.result_ready.emit)
     manager.sig_external_result.connect(lambda _result: connections_window.show())
@@ -216,74 +261,56 @@ def main():
             connections_window.shared_text.appendPlainText('Shared question: '+value['q']+'\nShared answer: '+value['a']+'\n')
         else:_show_scene(value['scene'])
     manager.sig_collab_message.connect(_shared_message)
-    settings_window.preview_voice.connect(lambda: manager._submit(manager._reply_local("Hello, I'm Clicky. This is my current voice.")))
-
-    from PyQt6.QtWidgets import QLabel
-    caption = QLabel()
-    caption.setWindowFlags(Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowTransparentForInput)
-    caption.setStyleSheet("background: #101722; color: white; padding: 14px; border-radius: 10px; font-size: 18px;")
-    caption.setWordWrap(True)
-    caption.setFixedWidth(620)
-    def _caption(text):
-        from storage import setting
-        if not text or not setting('captions',True):
-            caption.hide()
-            return
-        from PyQt6.QtGui import QCursor
-        screen = app.screenAt(QCursor.pos()) or app.primaryScreen()
-        area = screen.availableGeometry()
-        caption.setText(text)
-        caption.adjustSize()
-        caption.move(area.center().x()-caption.width()//2,area.bottom()-caption.height()-30)
-        caption.show()
-        try:
-            from screen.privacy import exclude_window
-            exclude_window(caption)
-        except OSError:
-            caption.hide()
-    manager.sig_caption.connect(_caption)
+    settings_window.preview_voice.connect(lambda: manager.speak_text("Hello, I'm Clicky. This is my current voice."))
 
     def _dictation_ready(text,context):
         from PyQt6.QtWidgets import QMessageBox
         from tutor import is_sensitive_window
         try:
-            current = foreground()
-            if current['hwnd'] != context.get('hwnd') or is_sensitive_window(current['title']):
-                raise ValueError("The destination changed or may be private")
-            import uiautomation as auto
-            control = auto.GetFocusedControl()
-            if control is None or control.GetPropertyValue(30019):
-                raise ValueError("The focused field is protected")
-            if control.ControlTypeName not in {'EditControl','DocumentControl'}:
-                raise ValueError("No editable field is focused")
+            from desktop import type_dictation
             from pynput.keyboard import Controller
-            Controller().type(text)
+            type_dictation(text, context, is_sensitive_window, Controller(),
+                lambda: manager._cancel_flag or context.get('capture_id') != getattr(manager, '_capture_id', None))
         except Exception as exc:
+            remaining = getattr(exc, 'remaining', text)
             box = QMessageBox(panel)
             box.setWindowTitle("Dictation ready")
-            box.setText(f"{exc}. Your transcript is below; it was not inserted.")
-            box.setDetailedText(text)
-            copy = box.addButton("Copy transcript",QMessageBox.ButtonRole.ActionRole)
+            box.setText(f"{exc}. Check the destination before inserting the remaining transcript below; some text may already have been typed.")
+            box.setDetailedText(remaining)
+            copy = box.addButton("Copy remaining transcript",QMessageBox.ButtonRole.ActionRole)
             box.addButton(QMessageBox.StandardButton.Close)
             box.exec()
             if box.clickedButton() is copy:
-                app.clipboard().setText(text)
+                app.clipboard().setText(remaining)
     manager.sig_dictation_ready.connect(_dictation_ready)
 
     def _review_drive(value):
         from drive import validate_plan, describe
         from PyQt6.QtWidgets import QMessageBox
-        context = dict(getattr(manager, "_drive_context", {}))
-        approved = QMessageBox.question(panel, "Clicky Drive — review actions", describe(validate_plan(value)),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+        pending = getattr(manager, "_pending_drive", None)
+        plan = validate_plan(value)
+        if (not pending or len(pending) < 4
+                or pending[0].title != plan.title
+                or pending[0].observation_id != plan.observation_id
+                or tuple(pending[0].actions) != tuple(plan.actions)):
+            tray.show_notification("Drive did not start", "This preview is no longer current. Ask again using the current screen.")
+            return
+        context = dict(pending[3]) if pending and len(pending) > 3 else {}
+        approved = _confirm_action(panel, "Clicky Drive — review actions",
+            describe(plan, pending[4] if len(pending) > 4 else None) + "\n\nTarget window: " + context.get('title', 'Unknown'))
+        if getattr(manager, "_pending_drive", None) is not pending:
+            tray.show_notification("Drive did not start", "This preview changed while you were reviewing it. Ask again using the current screen.")
+            return
         if approved:
             try:
                 restore(context)
+                current = foreground()
+                if current.get('hwnd') != context.get('hwnd') or current.get('pid') != context.get('pid'):
+                    raise OSError("The approved window changed; ask again using the current screen")
             except (OSError, KeyError) as exc:
                 approved = False
                 tray.show_notification("Drive did not start", str(exc))
-        manager.approve_drive(approved)
+        manager.approve_drive(approved, pending)
     manager.sig_drive_request.connect(_review_drive)
     manager.sig_drive_progress.connect(lambda message: tray.show_notification("Clicky Drive", message))
 
@@ -333,11 +360,23 @@ def main():
 
     # Panel → Manager
     panel.on_model_changed.connect(manager.set_model)
-    panel.on_text_submitted.connect(manager.submit_text)
-    panel.on_stop_requested.connect(manager.stop)
+    panel.on_push_to_talk_pressed.connect(manager.on_hotkey_press)
+    panel.on_push_to_talk_released.connect(manager.on_hotkey_release)
+    panel.refresh_for_provider(cfg.llm_provider())
+    def _submit_panel_text(text):
+        from companion_manager import ACTION_REQUEST_RE
+        from tutor import is_locate
+        import re
+        if ACTION_REQUEST_RE.search(text) or is_locate(text) or re.search(r'\b(screen|page|window)\b', text, re.I):
+            try:
+                from desktop import query_target
+                manager._desktop_context = query_target(dict(_last_foreground[0]))
+            except OSError as exc:
+                tray.show_notification('Select the app to use with Clicky', str(exc))
+                return
+        manager.submit_text(text)
+    panel.on_text_submitted.connect(_submit_panel_text)
     manager.sig_turn_started.connect(panel.begin_turn)
-    panel.on_new_chat.connect(manager.clear_history)
-    panel.on_new_chat.connect(panel.clear_response)
 
     def _on_doc_dropped(path: str):
         ok = manager.attach_document(path)
@@ -384,13 +423,15 @@ def main():
             return
         from PyQt6.QtGui import QImage
         from PIL import Image
-        image = overlay.grab().toImage().convertToFormat(QImage.Format.Format_RGBA8888)
+        window = overlay.primary_window
+        if window is None:
+            manager._recorder._overlay = None
+            return
+        pixmap = window.grab()
+        image = pixmap.toImage().convertToFormat(QImage.Format.Format_RGBA8888)
         ink = Image.frombytes('RGBA',(image.width(),image.height()),image.bits().asstring(image.sizeInBytes()))
-        primary = app.primaryScreen()
-        scale = primary.devicePixelRatio()
-        desired = (round(overlay.width()*scale), round(overlay.height()*scale))
-        if ink.size != desired:ink=ink.resize(desired)
-        manager._recorder._overlay = (ink, overlay.x(), overlay.y(), scale)
+        scale = pixmap.devicePixelRatio()
+        manager._recorder._overlay = (ink, window.x(), window.y(), scale)
     _record_timer = QTimer(app)
     _record_timer.timeout.connect(_record_overlay)
     _record_timer.start(125)
@@ -453,7 +494,11 @@ def main():
     tray.on_attach_doc.connect(_attach_doc)
 
     def _switch(name: str):
-        manager.set_active_provider(name)
+        try:
+            manager.set_active_provider(name)
+        except (OSError, ValueError) as exc:
+            tray.show_notification("Provider unchanged", f"Could not save the selection: {exc}")
+            return
         panel.refresh_for_provider(name)       # repopulate model dropdown + badge
         tray.rebuild_menu()                    # tick mark moves to new provider
         tray.show_notification("Clicky", f"Switched to {name}")
@@ -542,7 +587,11 @@ def main():
             # A new key can change which provider is active, so refresh every
             # surface that renders the provider name or model list.
             provider = cfg.llm_provider()
-            manager.set_active_provider(provider)
+            try:
+                manager.set_active_provider(provider)
+            except (OSError, ValueError) as exc:
+                tray.show_notification("Provider unchanged", f"Could not apply the selection: {exc}")
+                return
             panel.refresh_for_provider(provider)
             tray.rebuild_menu()
             tray.show_notification("Clicky", f"API keys saved — using {provider}")
@@ -602,7 +651,7 @@ def main():
     tray.on_quit.connect(lambda: (tray.hide_icon(), manager.shutdown(), app.quit()))
 
     # ── Global hotkey ─────────────────────────────────────────────────────────
-    _shortcuts = []
+    _shortcuts = {}
     _text_shortcut = [None]
     from PyQt6.QtCore import QObject, pyqtSignal
     class ChatShortcut(QObject):
@@ -612,28 +661,55 @@ def main():
     def _install_shortcuts():
         from storage import setting
         import keyboard
-        for shortcut in _shortcuts:
-            shortcut.stop()
-        _shortcuts.clear()
-        if _text_shortcut[0] is not None:
-            keyboard.remove_hotkey(_text_shortcut[0])
-        for on_press,on_release,key in ((manager.on_hotkey_press,manager.on_hotkey_release,cfg.hotkey),
-                                        (manager.begin_dictation,manager.on_hotkey_release,setting('dictation_hotkey','ctrl+alt+d'))):
-            shortcut = GlobalHotkeyMonitor(on_press=on_press,on_release=on_release,hotkey=key)
-            shortcut.start()
-            _shortcuts.append(shortcut)
-        _text_shortcut[0] = keyboard.add_hotkey(setting('text_hotkey','ctrl+alt+t'),chat_shortcut.show.emit)
+        for role, on_press, key in (
+            ("talk", manager.on_hotkey_press, cfg.hotkey),
+            ("dictation", manager.begin_dictation, setting('dictation_hotkey', 'ctrl+alt+d')),
+        ):
+            old = _shortcuts.get(role)
+            if old and old._hotkey == key.lower():
+                continue
+            shortcut = GlobalHotkeyMonitor(on_press, manager.on_hotkey_release, key)
+            if shortcut.start():
+                _shortcuts[role] = shortcut
+                if old:
+                    old.stop()
+            else:
+                tray.show_notification("Shortcut unavailable", f"Could not register {key} for {role}. Check Settings > Shortcuts.")
+        key = setting('text_hotkey', 'ctrl+alt+t')
+        old = _text_shortcut[0]
+        if old and old[0] == key:
+            return
+        try:
+            handle = keyboard.add_hotkey(key, chat_shortcut.show.emit)
+        except Exception:
+            tray.show_notification("Shortcut unavailable", f"Could not register {key} for typed chat.")
+            return
+        _text_shortcut[0] = (key, handle)
+        if old:
+            keyboard.remove_hotkey(old[1])
     settings_window.shortcuts_changed.connect(_install_shortcuts)
     _install_shortcuts()
 
-    # Esc = cancel current generation (kills Ollama ramble mid-stream)
     stop_key = StopHotkey(on_stop=manager.stop, key="esc")
-    stop_key.start()
+    if not stop_key.start():
+        tray.show_notification("Esc unavailable", "Use Stop in the tray menu to cancel a reply.")
+    def _shutdown_shortcuts():
+        import keyboard
+        for shortcut in _shortcuts.values():
+            shortcut.stop()
+        _shortcuts.clear()
+        if _text_shortcut[0] is not None:
+            try:
+                keyboard.remove_hotkey(_text_shortcut[0][1])
+            except Exception:
+                pass
+            _text_shortcut[0] = None
+        stop_key.stop()
+    app.aboutToQuit.connect(_shutdown_shortcuts)
 
-    # ── Show UI + start listener ──────────────────────────────────────────────
     overlay.show()        # persistent overlay (cursor follow)
     from screen.privacy import exclude_window
-    for window in (overlay, panel):
+    for window in (panel,):
         try:
             exclude_window(window)
         except OSError as exc:
@@ -670,7 +746,10 @@ def main():
     except Exception as e:
         print(f"[setup-wizard] skipped: {e}")
 
-    sys.exit(app.exec())
+    try:
+        sys.exit(app.exec())
+    finally:
+        instance_lock.unlock()
 
 
 # Module-level slots keeping references to the setup wizard [0] and the API

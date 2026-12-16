@@ -48,6 +48,13 @@ def _friendly_error(e: Exception, model: str) -> str | None:
         )
     if isinstance(e, openai.AuthenticationError):
         return "OpenAI rejected your API key. Check it under Tray → Setup & Diagnostics → API Keys."
+    if isinstance(e, openai.BadRequestError):
+        low = str(e).lower()
+        if "model" in low and any(marker in low for marker in ("not found", "not supported", "unavailable")):
+            return (
+                f"OpenAI rejected model '{model}'. It may not be enabled for this account "
+                "or may not support the chat endpoint. Refresh the model list or choose another model."
+            )
     if isinstance(e, openai.RateLimitError):
         low = str(e).lower()
         if "quota" in low or "billing" in low or "credit" in low:
@@ -61,15 +68,24 @@ class OpenAIProvider(BaseLLMProvider):
         # OPENAI_BASE_URL turns this into a generic OpenAI-compatible client:
         # DeepSeek (https://api.deepseek.com), Alibaba DashScope/Qwen,
         # SiliconFlow, OpenRouter, etc. Set OPENAI_DEFAULT_MODEL to match.
-        kwargs = {"api_key": cfg.openai_api_key}
+        if not cfg.openai_base_url and not cfg.openai_api_key:
+            raise RuntimeError("OpenAI API key is missing. Add it under Tray → Setup & Diagnostics → API Keys.")
+        # Explicit base URL prevents OPENAI_BASE_URL in the process environment
+        # from redirecting the official credential.
+        kwargs = {"api_key": cfg.openai_api_key, "base_url": "https://api.openai.com/v1"}
         if cfg.openai_base_url:
-            kwargs["base_url"] = cfg.openai_base_url
+            kwargs["base_url"] = cfg.validate_openai_endpoint(cfg.openai_base_url, cfg.openai_default_model or "pending-model")
+            kwargs["api_key"] = cfg.openai_custom_api_key or "clicky-no-key"
+        # The SDK checks explicit header omissions on each request.
+        self._keyless = bool(cfg.openai_base_url and not cfg.openai_custom_api_key)
         self._client = AsyncOpenAI(**kwargs)
         self._custom_server = bool(cfg.openai_base_url)
 
     def _request_kwargs(self, model: str, messages: list) -> dict:
         kwargs: dict = dict(model=model, messages=messages, stream=True)
         if self._custom_server:
+            if self._keyless:
+                kwargs["extra_headers"] = {"Authorization": openai.Omit()}
             # Third-party servers mostly still speak the original parameter.
             kwargs["max_tokens"] = MAX_TOKENS
             return kwargs
@@ -115,7 +131,13 @@ class OpenAIProvider(BaseLLMProvider):
         system_prompt: str,
         model: str | None = None,
     ) -> AsyncIterator[str]:
-        model = model or cfg.openai_default_model or DEFAULT_MODEL
+        model = model or cfg.openai_default_model
+        if not model:
+            if self._custom_server:
+                raise RuntimeError(
+                    "Custom OpenAI-compatible server needs its model ID. Set OPENAI_DEFAULT_MODEL in setup."
+                )
+            model = DEFAULT_MODEL
 
         messages = [{"role": "system", "content": system_prompt}]
 
@@ -129,7 +151,7 @@ class OpenAIProvider(BaseLLMProvider):
                 "image_url": {"url": f"data:image/jpeg;base64,{img_b64}", "detail": "high"},
             })
         content.append({"type": "text", "text": user_text})
-        messages.append({"role": "user", "content": content})
+        messages.append({"role": "user", "content": user_text if self._custom_server and not screenshots_b64 else content})
 
         kwargs = self._request_kwargs(model, messages)
 
@@ -141,6 +163,9 @@ class OpenAIProvider(BaseLLMProvider):
             except openai.BadRequestError as e:
                 if attempt < 2 and self._adapt(kwargs, str(e)):
                     continue
+                friendly = _friendly_error(e, model)
+                if friendly:
+                    raise RuntimeError(friendly) from e
                 raise
             except Exception as e:
                 friendly = _friendly_error(e, model)
@@ -172,7 +197,8 @@ class OpenAIProvider(BaseLLMProvider):
 
     async def health_check(self) -> bool:
         try:
-            await self._client.models.list()
+            options = {"extra_headers": {"Authorization": openai.Omit()}} if self._keyless else {}
+            await self._client.models.list(**options)
             return True
         except Exception:
             return False

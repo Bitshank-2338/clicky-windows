@@ -7,6 +7,7 @@ from typing import AsyncIterator, List
 import httpx
 
 from ai.base_provider import BaseLLMProvider, Message
+from ai.ollama_bootstrap import normalize_ollama_host
 from ai.ollama_models_registry import (
     DEFAULT_VISION_MODEL, is_dead_model, is_shipped_default, is_vision_capable,
     preferred_models,
@@ -101,7 +102,7 @@ class OllamaProvider(BaseLLMProvider):
     _TAGS_TTL_S = 30.0
 
     def __init__(self):
-        self._base = cfg.ollama_host.rstrip("/")
+        self._base = normalize_ollama_host(cfg.ollama_host)
         # Kept for backward compat with old code paths reading self._model
         self._model = cfg.ollama_model
         self._client = httpx.AsyncClient(
@@ -117,6 +118,16 @@ class OllamaProvider(BaseLLMProvider):
 
     def _pick_model(self, has_screenshots: bool) -> str:
         return cfg.get_ollama_model("vision" if has_screenshots else "text")
+
+    async def supports_images(self, model: str | None = None) -> bool:
+        """Report image support for the selected model without resolving/swapping it.
+
+        With no override, use Clicky's configured text model, which is the role
+        used for structured requests that do not attach screenshots.
+        """
+        chosen = model if model is not None else self._pick_model(False)
+        capabilities = await self._capabilities(chosen)
+        return "vision" in capabilities if capabilities else is_vision_capable(chosen)
 
     # ── What is actually installed ───────────────────────────────────────────
 
@@ -144,8 +155,16 @@ class OllamaProvider(BaseLLMProvider):
             )
             if r.status_code == 200:
                 caps = list(r.json().get("capabilities") or [])
-        except Exception:
-            pass
+        except httpx.ConnectError:
+            # Local startup can take seconds. Keep Stop, voice and other tasks responsive.
+            from ai.ollama_bootstrap import ensure_ollama_running, _is_local_ollama_host
+            if not _is_local_ollama_host(self._base) or not await asyncio.to_thread(ensure_ollama_running, timeout=8):
+                raise RuntimeError("Cannot reach Ollama. Start Ollama or check its server address in Settings.") from None
+            r = await self._client.post(f"{self._base}/api/show", json={"model": model}, timeout=15)
+            if r.status_code == 200:
+                caps = list(r.json().get("capabilities") or [])
+        except (httpx.HTTPError, ValueError):
+            return []
         self._caps_cache[model] = caps
         return caps
 

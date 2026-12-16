@@ -130,6 +130,11 @@ QUIZ_REVIEW_RE = re.compile(
     re.IGNORECASE,
 )
 
+JOURNAL_ALL_RE = re.compile(
+    r"\b(show|open|read)\s+(?:me\s+)?(?:my\s+)?journal\b|\bjournal\s+entries\b",
+    re.IGNORECASE,
+)
+
 # ── Identity questions ────────────────────────────────────────────────────────
 # OpenAI / Claude refuse to identify people in images even when the answer is
 # trivially in their training data. So when the user asks "who is X" / "tell me
@@ -176,6 +181,10 @@ def is_journal_week(q: str) -> bool:
     return JOURNAL_WEEK_RE.search(q or "") is not None
 
 
+def is_journal_all(q: str) -> bool:
+    return JOURNAL_ALL_RE.search(q or "") is not None
+
+
 def is_quiz_review(q: str) -> bool:
     return QUIZ_REVIEW_RE.search(q or "") is not None
 
@@ -183,8 +192,8 @@ def is_quiz_review(q: str) -> bool:
 # ── Privacy guard — block sensitive windows from being screenshotted ──────────
 
 PRIVACY_BLOCKLIST = (
-    r"\b(password|credential|secret|keepass|bitwarden|1password|lastpass|"
-    r"authenticator|banking|sign\s*in|login)\b|(?<![\w])\.env(?:\b|$)"
+    r"\b(password|credentials?|api[ -]?keys?|secret|keepass|bitwarden|1password|lastpass|"
+    r"authenticator|bank(?:ing)?|credit\s*card|sign\s*in|login)\b|(?<![\w])\.env(?:\b|$)"
 )
 _PRIVACY_RE = re.compile(PRIVACY_BLOCKLIST, re.IGNORECASE)
 
@@ -194,8 +203,13 @@ def is_sensitive_window(title: str) -> bool:
 
 
 def target_name(query: str) -> str:
-    """Remove request words before comparing with accessibility element names."""
-    query = re.sub(r"[?.!]+$", "", query.strip())
-    query = re.sub(r"^(?:(?:where\s+(?:is|are)|where's|show\s+me|point\s+(?:at|to)|click(?:\s+on)?|find|locate|highlight|how\s+(?:do|can)\s+i\s+(?:find|click|open|access))\s+)(?:the\s+)?", "", query, flags=re.I)
-    query = re.sub(r"\s*(?:kahan(?:\s+hai)?|कहाँ(?:\s+है)?|कहां(?:\s+है)?|दिखाओ)\s*$", "", query, flags=re.I).strip()
-    return re.sub(r"\s+(?:button|icon|field|bar|menu|बटन)$", "", query, flags=re.I).strip()
+    """Keep likely control names while stripping the full action sentence."""
+    query = re.sub(r"[?.!]+$", "", (query or "").strip())
+    query = re.sub(r"^(?:(?:please|could you|would you|can you|help me)\s+)*", "", query, flags=re.I)
+    query = re.sub(r"^(?:(?:where\s+(?:is|are)|where's|show\s+me|point\s+(?:at|to)|click(?:\s+on)?|tap|press|select|choose|open|find|locate|highlight|scroll\s+to|how\s+(?:do|can)\s+i\s+(?:find|click|open|access))\s+)(?:the\s+)?", "", query, flags=re.I)
+    query = re.sub(r"\s*(?:kahan(?:\s+hai)?|कहाँ(?:\s+है)?|कहां(?:\s+है)?|दिखाओ)\s*$", "", query, flags=re.I)
+    # One utterance can name several controls (e.g. "click Save then open Settings").
+    query = re.sub(r"\b(?:click(?:\s+on)?|tap|press|select|choose|open|find|locate|highlight|scroll\s+to|then|after that|please|could you|would you|can you|help me|the|a|an|on|at|into|in|and)\b", " ", query, flags=re.I)
+    query = re.sub(r"\s+(?:button|icon|field|bar|menu|बटन)\b", " ", query, flags=re.I)
+    query = re.sub(r"[,;:]", " ", query)
+    return " ".join(query.split()).strip()

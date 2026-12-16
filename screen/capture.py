@@ -25,8 +25,50 @@ import mss
 import mss.tools
 from PIL import Image
 from screen.privacy import redact, sensitive_rectangles
+from PyQt6.QtCore import QObject, pyqtSignal
 
 _display_layout = []
+
+
+class DisplayWatcher(QObject):
+    """Keep capture geometry current for existing and newly connected displays."""
+    changed = pyqtSignal()
+    _signals = ("geometryChanged", "logicalDotsPerInchChanged", "physicalDotsPerInchChanged")
+
+    def __init__(self, app):
+        super().__init__(app)
+        self._app = app
+        self._screens = []
+        for screen in app.screens():
+            self._attach(screen)
+        app.screenAdded.connect(self._added)
+        app.screenRemoved.connect(self._removed)
+        app.primaryScreenChanged.connect(self._refresh)
+        configure_displays(app.screens())
+
+    def _attach(self, screen):
+        if screen not in self._screens:
+            self._screens.append(screen)
+            for name in self._signals:
+                getattr(screen, name).connect(self._refresh)
+
+    def _added(self, screen):
+        self._attach(screen)
+        self._refresh()
+
+    def _removed(self, screen):
+        if screen in self._screens:
+            self._screens.remove(screen)
+            for name in self._signals:
+                try:
+                    getattr(screen, name).disconnect(self._refresh)
+                except (RuntimeError, TypeError):
+                    pass
+        self._refresh()
+
+    def _refresh(self, *_args):
+        configure_displays(self._app.screens())
+        self.changed.emit()
 
 
 def configure_displays(screens):

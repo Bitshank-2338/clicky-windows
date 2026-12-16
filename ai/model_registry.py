@@ -16,11 +16,10 @@ Three things this module is careful about, each learned the hard way:
      pinned on top, rather than alphabetically.
 
   2. A vendor's model list is not a list of models that work. OpenAI returns
-     deprecated models that 404, Responses-only "pro" models that reject chat
-     requests, and image/audio/search models; Gemini returns TTS, image and
-     live-audio models under the same generateContent method as chat models.
-     Picking any of those made Clicky fail or go silent, so lists are filtered
-     and, for OpenAI, each survivor is probed once with a tiny request.
+     deprecated models and image/audio/search models; Gemini returns TTS,
+     image and live-audio models under the same generateContent method as chat
+     models. Lists are filtered without billable inference probes; account and
+     endpoint access remains request-time.
 
   3. The cache can outlive the logic that produced it. Entries carry a schema
      version, so shipping a better filter invalidates older caches immediately
@@ -37,6 +36,7 @@ import json
 import os
 import re
 import time
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -50,7 +50,7 @@ CACHE_TTL_SECONDS = 24 * 60 * 60
 
 # Bump whenever filtering / ordering / flags change, so older caches written by
 # previous logic are ignored rather than trusted for their full TTL.
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 # Curated fallback lists — used when the live endpoint is unreachable AND the
@@ -58,19 +58,18 @@ SCHEMA_VERSION = 2
 # Listed in the order they should appear: the first entry is the default.
 _FALLBACKS: dict[str, list[dict]] = {
     "claude": [
-        {"id": "claude-sonnet-5-5",         "label": "Claude Sonnet 5.5", "vision": True},
-        {"id": "claude-opus-5-5",           "label": "Claude Opus 5.5",   "vision": True},
-        {"id": "claude-fable-5-1",          "label": "Claude Fable 5.1",  "vision": True},
-        {"id": "claude-haiku-4-5-20251001", "label": "Claude Haiku 4.5",  "vision": True},
+        {"id": "claude-sonnet-5-5", "label": "Claude Sonnet 5.5", "vision": True, "availability": "unverified"},
+        {"id": "claude-opus-5-5",   "label": "Claude Opus 5.5",   "vision": True, "availability": "unverified"},
+        {"id": "claude-fable-5-2",  "label": "Claude Fable 5.2",  "vision": True, "availability": "unverified"},
+        {"id": "claude-haiku-5-5",  "label": "Claude Haiku 5.5",  "vision": True, "availability": "unverified"},
     ],
     "openai": [
-        {"id": "gpt-6-sol",    "label": "GPT-6 Sol",    "vision": True},
-        {"id": "gpt-6-luna",   "label": "GPT-6 Luna",   "vision": True},
-        {"id": "gpt-6.1-sol",  "label": "GPT-6.1 Sol",  "vision": True},
-        {"id": "gpt-6-astra",  "label": "GPT-6 Astra",  "vision": True},
-        {"id": "gpt-5.4-mini", "label": "GPT-5.4 mini", "vision": True},
-        {"id": "gpt-4.1",      "label": "GPT-4.1",      "vision": True},
-        {"id": "gpt-4o",       "label": "GPT-4o",       "vision": True},
+        {"id": "gpt-6.1-sol", "label": "GPT-6.1 Sol", "vision": True, "availability": "unverified"},
+        {"id": "gpt-6-sol",   "label": "GPT-6 Sol",   "vision": True, "availability": "unverified"},
+        {"id": "gpt-6-luna",  "label": "GPT-6 Luna",  "vision": True, "availability": "unverified"},
+        {"id": "gpt-6-astra", "label": "GPT-6 Astra", "vision": True, "availability": "unverified"},
+        {"id": "gpt-4.1",     "label": "GPT-4.1",     "vision": True, "availability": "unverified"},
+        {"id": "gpt-4o",      "label": "GPT-4o",      "vision": True, "availability": "unverified"},
     ],
     "gemini": [
         {"id": "gemini-3.6-flash",       "label": "Gemini 3.6 Flash",        "vision": True},
@@ -80,12 +79,21 @@ _FALLBACKS: dict[str, list[dict]] = {
     ],
 }
 
+_CLAUDE_RETIRED = {
+    "claude-opus-4-1-20250805", "claude-opus-4-20250514",
+    "claude-sonnet-4-20250514", "claude-3-7-sonnet-20250219",
+    "claude-3-5-haiku-20241022", "claude-3-haiku-20240307",
+    "claude-3-5-sonnet-20240620", "claude-3-5-sonnet-20241022",
+    "claude-3-sonnet-20240229", "claude-3-opus-20240229",
+    "claude-2", "claude-2.0", "claude-2.1", "claude-1.0", "claude-1.1",
+    "claude-1.2", "claude-1.3", "claude-instant-1.0",
+    "claude-instant-1.1", "claude-instant-1.2",
+}
+
 
 def _data_dir() -> Path:
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    d = Path(base) / "Clicky"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+    from storage import data_dir
+    return data_dir()
 
 
 def _cache_path(provider: str) -> Path:
@@ -178,6 +186,22 @@ _OPENAI_NON_CHAT = (
     "diarize", "translate", "computer-use", "davinci", "babbage",
 )
 
+# Retired aliases listed on OpenAI's API deprecations page. Account model
+# catalogues may retain them briefly after serving ends; a picker should not.
+_OPENAI_RETIRED = {
+    "gpt-5-chat-latest", "gpt-5.1-chat-latest", "gpt-5.2-chat-latest",
+    "gpt-5.3-chat-latest", "o1-pro", "o1-pro-2025-03-19",
+    "o1", "o1-2024-12-17", "o1-preview", "o3-mini", "o3-mini-2025-01-31",
+    "o4-mini", "o4-mini-2025-04-16",
+    "gpt-4-turbo", "gpt-4-turbo-2024-04-09",
+    "gpt-4-turbo-preview", "gpt-4-0125-preview",
+    "gpt-4.1-nano", "gpt-4.1-nano-2025-04-14", "gpt-4.5-preview",
+    "gpt-4o-2024-05-13",
+    "gpt-5.4-cyber", "chatgpt-4o-latest",
+    "gpt-4-1106-preview", "gpt-4-vision-preview", "gpt-4-1106-vision-preview",
+    "gpt-4-32k", "gpt-4-32k-0613", "gpt-4-32k-0314",
+}
+
 
 def _is_openai_chat_model(mid: str) -> bool:
     """True for ids that can plausibly hold a chat-completions conversation.
@@ -191,12 +215,11 @@ def _is_openai_chat_model(mid: str) -> bool:
         return False
     if any(marker in mid for marker in _OPENAI_NON_CHAT):
         return False
+    if mid in _OPENAI_RETIRED:
+        return False
     # "-pro" models exist only on the Responses API; chat completions rejects
     # them, so offering one makes Clicky fail on every question.
     if re.search(r"(^|-)pro($|-)", mid):
-        return False
-    # Dated snapshots (gpt-5-2025-08-07, gpt-4o-2024-08-06) duplicate the alias.
-    if re.search(r"-\d{4}-\d{2}-\d{2}$", mid) or re.search(r"-\d{4}$", mid):
         return False
     # Legacy: no vision, 8k context, superseded long ago.
     if mid.startswith("gpt-3.5") or mid in ("gpt-4", "gpt-4-0613") or mid.startswith("gpt-4-turbo-preview"):
@@ -204,9 +227,63 @@ def _is_openai_chat_model(mid: str) -> bool:
     return True
 
 
-def _openai_vision(mid: str) -> bool:
+def _shutdown_date_has_passed(shutdown_date: str | None, today: date | None = None) -> bool:
+    """Honor OpenAI's optional model shutdown date; unknown formats stay visible."""
+    if not shutdown_date:
+        return False
+    try:
+        value = datetime.fromisoformat(shutdown_date.replace("Z", "+00:00"))
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=timezone.utc)
+        return value.date() <= (today or datetime.now(timezone.utc).date())
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _openai_vision(mid: str, metadata: dict | None = None) -> bool:
+    metadata = metadata or {}
+    capabilities = metadata.get("capabilities") or {}
+    if isinstance(capabilities, dict) and "vision" in capabilities:
+        value = capabilities["vision"]
+        if isinstance(value, dict):
+            value = value.get("supported")
+        if value is not None:
+            return bool(value)
+    modalities = metadata.get("input_modalities") or metadata.get("modalities")
+    if modalities is None and isinstance(capabilities, dict):
+        modalities = capabilities.get("input_modalities") or capabilities.get("modalities")
+    if modalities is not None:
+        values = {str(v).lower() for v in modalities} if isinstance(modalities, (list, tuple, set)) else {str(modalities).lower()}
+        return bool(values & {"image", "images", "vision"})
     if mid in ("o3-mini", "o1-mini", "o1-preview") or mid.startswith(("o1-mini", "o1-preview", "o3-mini")):
         return False
+    # Unknown future IDs remain available for text chat, but are not
+    # advertised as image-capable without evidence.
+    return bool(re.match(r"^(gpt-(4o|4\.1|5|6)|o[134])(?:[-.]|$)", mid))
+
+
+def _openai_catalogue_supports_chat(metadata: dict) -> bool:
+    """Reject explicit catalogue declarations incompatible with chat calls."""
+    endpoints = metadata.get("supported_endpoints")
+    if endpoints is not None:
+        if isinstance(endpoints, str):
+            endpoints = [endpoints]
+        return any("/chat/completions" in str(endpoint).lower() for endpoint in endpoints)
+
+    capabilities = metadata.get("capabilities") or {}
+    if isinstance(capabilities, dict) and "chat" in capabilities:
+        value = capabilities["chat"]
+        if isinstance(value, dict):
+            value = value.get("supported")
+        if value is not None and not bool(value):
+            return False
+
+    modalities = metadata.get("input_modalities") or metadata.get("modalities")
+    if modalities is None and isinstance(capabilities, dict):
+        modalities = capabilities.get("input_modalities") or capabilities.get("modalities")
+    if modalities is not None:
+        values = {str(v).lower() for v in modalities} if isinstance(modalities, (list, tuple, set)) else {str(modalities).lower()}
+        return bool(values & {"text", "text_input"})
     return True
 
 
@@ -267,7 +344,7 @@ async def _fetch_claude() -> list[dict]:
             body = r.json()
             for m in body.get("data", []):
                 mid = m.get("id") or m.get("name")
-                if not mid:
+                if not mid or mid in _CLAUDE_RETIRED:
                     continue
                 # Models API reports capabilities; fall back to "yes" since all
                 # current Claude models accept images.
@@ -277,6 +354,7 @@ async def _fetch_claude() -> list[dict]:
                     "id": mid,
                     "label": m.get("display_name") or mid,
                     "vision": bool(img),
+                    "availability": "listed",
                 })
             if body.get("has_more") and body.get("last_id"):
                 after = body["last_id"]
@@ -298,57 +376,15 @@ async def _fetch_openai() -> list[dict]:
             headers={"Authorization": f"Bearer {cfg.openai_api_key}"},
         )
         r.raise_for_status()
-        ids = sorted({m.get("id") for m in r.json().get("data", []) if m.get("id")})
-        candidates = [i for i in ids if _is_openai_chat_model(i)]
-        candidates = await _verify_openai(client, candidates)
+        models = [
+            m for m in r.json().get("data", [])
+            if m.get("id") and _is_openai_chat_model(m["id"])
+            and _openai_catalogue_supports_chat(m)
+            and not _shutdown_date_has_passed(m.get("shutdown_date"))
+        ]
 
-    out = [{"id": i, "label": i, "vision": _openai_vision(i)} for i in candidates]
+    out = [{"id": m["id"], "label": m["id"], "vision": _openai_vision(m["id"], m), "availability": "listed"} for m in models]
     return _order_for_picker("openai", out)
-
-
-async def _verify_openai(client: httpx.AsyncClient, ids: list[str]) -> list[str]:
-    """Drop ids that the chat-completions endpoint will not actually serve.
-
-    /v1/models advertises deprecated models (which 404) and models limited to
-    other endpoints (which 400). One 16-token request each costs a fraction of
-    a cent in total and means the picker only ever offers models that answer.
-
-    Anything inconclusive (timeouts, 5xx, rate limiting) is kept: the goal is to
-    remove models that are known-bad, not to hide good ones on a bad network day.
-    """
-    sem = asyncio.Semaphore(6)
-    headers = {"Authorization": f"Bearer {cfg.openai_api_key}"}
-
-    async def usable(mid: str) -> bool:
-        async with sem:
-            try:
-                r = await client.post(
-                    "https://api.openai.com/v1/chat/completions",
-                    headers=headers,
-                    json={
-                        "model": mid,
-                        "messages": [{"role": "user", "content": "hi"}],
-                        "max_completion_tokens": 16,
-                    },
-                    timeout=30,
-                )
-            except Exception:
-                return True                      # inconclusive → keep
-            if r.status_code == 200 or r.status_code == 429 or r.status_code >= 500:
-                return True
-            # A reasoning model that spends the whole 16-token probe budget on
-            # thinking answers HTTP 400 "Could not finish the message because
-            # max_tokens or model output limit was reached". That is proof the
-            # model exists and accepted the request, so it must count as usable
-            # — o3 was being dropped from the picker intermittently without it.
-            if r.status_code == 400 and "output limit was reached" in r.text:
-                return True
-            return False                          # other 400 / 401 / 403 / 404 → not servable
-
-    results = await asyncio.gather(*(usable(i) for i in ids))
-    kept = [i for i, ok in zip(ids, results) if ok]
-    # If literally nothing survived the network is probably down; trust the list.
-    return kept or ids
 
 
 async def _fetch_gemini() -> list[dict]:
@@ -406,17 +442,21 @@ def _read_cache(provider: str) -> Optional[dict]:
         return None
     # A cache written by older filtering logic is worse than no cache: it can
     # hide new models for weeks, or offer ones that never worked.
-    if blob.get("schema") != SCHEMA_VERSION:
+    if (not isinstance(blob, dict) or blob.get("schema") != SCHEMA_VERSION
+            or not isinstance(blob.get("models"), list)):
         return None
     return blob
 
 
 def cached_models(provider: str) -> list[dict]:
     """Read on-disk cache, falling back to a curated list if missing."""
+    if provider == "openai" and cfg.openai_base_url:
+        return []  # A compatible server needs its own catalogue, not OpenAI's.
     blob = _read_cache(provider)
-    if blob and blob.get("models"):
-        return blob["models"]
-    return list(_FALLBACKS.get(provider, []))
+    if blob is not None:
+        return [dict(m) for m in blob["models"] if isinstance(m, dict)]
+    return [dict(m, availability=m.get("availability", "unverified"))
+            for m in _FALLBACKS.get(provider, [])]
 
 
 def cache_is_stale(provider: str, ttl: int = CACHE_TTL_SECONDS) -> bool:
@@ -434,26 +474,37 @@ async def refresh(provider: str) -> list[dict]:
     fetcher = _FETCHERS.get(provider)
     if not fetcher:
         raise ValueError(f"No live model fetcher for provider '{provider}'")
+    if provider == "openai" and cfg.openai_base_url:
+        # A compatible server has its own catalogue; do not call or overwrite
+        # the direct OpenAI API cache when this provider uses a custom base URL.
+        return []
+    key = {"claude": cfg.anthropic_api_key, "openai": cfg.openai_api_key,
+           "gemini": cfg.google_api_key}[provider]
+    if not key:
+        raise RuntimeError(f"{provider.title()} API key is missing; add it in Setup & Diagnostics → API Keys.")
     models = await fetcher()
-    if not models:
-        # No key → no models. Don't overwrite cache with empty list.
-        return cached_models(provider)
     blob = {"schema": SCHEMA_VERSION, "fetched_at": time.time(), "models": models}
     _cache_path(provider).write_text(json.dumps(blob, indent=2), encoding="utf-8")
     return models
 
 
 async def refresh_all_stale() -> dict[str, int]:
-    """Refresh every provider whose cache is stale. Returns counts per provider."""
-    results = {}
-    for provider in _FETCHERS:
-        if cache_is_stale(provider):
-            try:
-                ms = await refresh(provider)
-                results[provider] = len(ms)
-            except Exception as e:
-                results[provider] = -1   # signals failure
-    return results
+    """Refresh the active provider's stale catalogue, if it has one.
+
+    This runs automatically at startup. Other providers are refreshed only by
+    an explicit provider refresh action.
+    """
+    provider = cfg.llm_provider()
+    if provider not in _FETCHERS or (provider == "openai" and cfg.openai_base_url):
+        return {}
+    key = {"claude": cfg.anthropic_api_key, "openai": cfg.openai_api_key,
+           "gemini": cfg.google_api_key}[provider]
+    if not key or not cache_is_stale(provider):
+        return {}
+    try:
+        return {provider: len(await refresh(provider))}
+    except Exception:
+        return {provider: -1}
 
 
 def model_ids(provider: str) -> list[str]:

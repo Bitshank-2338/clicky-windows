@@ -15,7 +15,7 @@ from __future__ import annotations
 import os
 import webbrowser
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QEvent, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit,
     QScrollArea, QWidget, QFrame, QCheckBox,
@@ -95,7 +95,8 @@ class ApiKeysDialog(QDialog):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Clicky — API Keys")
+        self._protecting_capture = False
+        self.setWindowTitle("Clicky — API Keys (credentials)")
         self.setModal(False)
         self.setMinimumSize(560, 560)
         self.setStyleSheet(STYLE)
@@ -139,6 +140,24 @@ class ApiKeysDialog(QDialog):
                 sep.setFrameShape(QFrame.Shape.HLine)
                 col.addWidget(sep)
             col.addLayout(self._provider_row(env_var, label, url, blurb))
+
+        custom_title = QLabel("Custom OpenAI-compatible server")
+        custom_title.setObjectName("name")
+        col.addWidget(custom_title)
+        hint = QLabel("Use a local server, DeepSeek, Qwen, SiliconFlow, or OpenRouter. Include /v1 if your server requires it. Leave URL blank for official OpenAI.")
+        hint.setWordWrap(True)
+        hint.setObjectName("hint")
+        col.addWidget(hint)
+        self._custom_url = QLineEdit(cfg.openai_base_url)
+        self._custom_url.setPlaceholderText("Base URL — e.g. http://localhost:1234/v1")
+        self._custom_model = QLineEdit(cfg.openai_default_model)
+        self._custom_model.setPlaceholderText("Model ID — exactly as your server expects")
+        self._custom_key = QLineEdit(cfg.openai_custom_api_key or "")
+        self._custom_key.setPlaceholderText("Separate custom server API key (optional)")
+        self._custom_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self._custom_url.textChanged.connect(lambda: self._custom_key.clear())
+        for edit in (self._custom_url, self._custom_model, self._custom_key):
+            col.addWidget(edit)
 
         col.addStretch(1)
         scroll.setWidget(body)
@@ -203,14 +222,63 @@ class ApiKeysDialog(QDialog):
 
     # ── Handlers ─────────────────────────────────────────────────────────
 
+    def _protect_capture(self):
+        from screen.privacy import exclude_window
+        if self._protecting_capture:
+            return False
+        self._protecting_capture = True
+        try:
+            exclude_window(self)
+            return True
+        except OSError:
+            self._reveal.setChecked(False)
+            self._status.setText("Keys stay hidden because screen-capture protection is unavailable.")
+            return False
+        finally:
+            self._protecting_capture = False
+
+    def event(self, event):
+        result = super().event(event)
+        if (event.type() == QEvent.Type.WinIdChange and hasattr(self, '_status')
+                and self.effectiveWinId()):
+            self._protect_capture()
+        return result
+
+    def showEvent(self, event):
+        self._protect_capture()
+        super().showEvent(event)
+
     def _on_reveal(self, shown: bool):
+        if shown and not self._protect_capture():
+            shown = False
         mode = (QLineEdit.EchoMode.Normal if shown
                 else QLineEdit.EchoMode.Password)
         for edit in self._edits.values():
             edit.setEchoMode(mode)
+        self._custom_key.setEchoMode(mode)
 
     def _on_save(self):
         changed, newly_added_llm = [], []
+        try:
+            url = cfg.validate_openai_endpoint(self._custom_url.text(), self._custom_model.text())
+        except ValueError as exc:
+            self._status.setText(str(exc))
+            return
+        model = self._custom_model.text().strip() if url else ""
+        key = self._custom_key.text().strip() if url else ""
+        custom_changed = bool(url or cfg.openai_base_url) and (url, model, key) != (
+            cfg.openai_base_url, cfg.openai_default_model, cfg.openai_custom_api_key or ""
+        )
+        if custom_changed:
+            try:
+                cfg.set_openai_endpoint(url, model, key)
+            except (OSError, ValueError) as exc:
+                self._status.setText(f"Could not save custom server: {exc}")
+                self.keys_saved.emit()
+                return
+            changed.append("Custom server")
+            if cfg.openai_available():
+                newly_added_llm.append("openai")
 
         for env_var, edit in self._edits.items():
             new = edit.text().strip()
@@ -220,6 +288,8 @@ class ApiKeysDialog(QDialog):
                 cfg.set_api_key(env_var, new)
             except (OSError, ValueError) as exc:
                 self._status.setText(f"Could not save {cfg.API_KEY_FIELDS[env_var][1]}: {exc}")
+                if changed:
+                    self.keys_saved.emit()
                 return
             changed.append(cfg.API_KEY_FIELDS[env_var][1])
             if new and env_var in LLM_PROVIDER_FOR_KEY:
@@ -234,11 +304,16 @@ class ApiKeysDialog(QDialog):
         # pasting a key while pinned to Ollama silently changes nothing, and
         # deleting the pinned provider's key leaves Clicky pointed at a
         # provider that can no longer answer.
-        if newly_added_llm:
-            cfg.set_active_llm(newly_added_llm[0])
-        elif (pinned := os.environ.get("CLICKY_ACTIVE_LLM", "").strip().lower()):
-            if pinned not in cfg.available_llm_providers():
-                cfg.clear_active_llm()
+        try:
+            if newly_added_llm:
+                cfg.set_active_llm(newly_added_llm[0])
+            elif (pinned := os.environ.get("CLICKY_ACTIVE_LLM", "").strip().lower()):
+                if pinned not in cfg.available_llm_providers():
+                    cfg.clear_active_llm()
+        except (OSError, ValueError) as exc:
+            self._status.setText(f"Keys were saved, but the provider selection could not be saved: {exc}")
+            self.keys_saved.emit()
+            return
 
         active = cfg.llm_provider()
         self._status.setText(

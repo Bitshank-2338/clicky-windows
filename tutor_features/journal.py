@@ -10,8 +10,8 @@ Voice queries that surface this:
     "show me my journal"                → all-time
     "quiz me on what I learned"         → spaced-repetition pull
 
-Spaced repetition uses the SM-2 lite algorithm:
-    intervals (days):  1, 3, 7, 14, 30
+Spaced review uses a fixed, deterministic interval schedule (not SM-2):
+    intervals after correct reviews (days):  1, 3, 7, 14, 30, 60, 120
     each entry has `next_review_at` and `streak` columns
     "correct" answer  → streak +1, push next_review out
     "wrong"  answer   → reset streak to 0, due tomorrow
@@ -19,12 +19,11 @@ Spaced repetition uses the SM-2 lite algorithm:
 
 from __future__ import annotations
 
-import os
 import sqlite3
 import time
-from datetime import datetime, timedelta
+from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
-from typing import Optional
 
 
 _INTERVALS_DAYS = (1, 3, 7, 14, 30, 60, 120)
@@ -35,32 +34,40 @@ def _db_path() -> Path:
     return data_dir() / "journal.db"
 
 
-def _connect() -> sqlite3.Connection:
+@contextmanager
+def _connect():
     conn = sqlite3.connect(_db_path())
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS entries (
-            id              INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at      REAL NOT NULL,
-            app_key         TEXT,
-            window_title    TEXT,
-            question        TEXT NOT NULL,
-            answer          TEXT NOT NULL,
-            provider        TEXT,
-            model           TEXT,
-            streak          INTEGER DEFAULT 0,
-            next_review_at  REAL,
-            tags            TEXT
+    try:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS entries (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at      REAL NOT NULL,
+                app_key         TEXT,
+                window_title    TEXT,
+                question        TEXT NOT NULL,
+                answer          TEXT NOT NULL,
+                provider        TEXT,
+                model           TEXT,
+                streak          INTEGER DEFAULT 0,
+                next_review_at  REAL,
+                tags            TEXT
+            )
+        """)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS ix_entries_created "
+            "ON entries (created_at DESC)"
         )
-    """)
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS ix_entries_created "
-        "ON entries (created_at DESC)"
-    )
-    conn.execute(
-        "CREATE INDEX IF NOT EXISTS ix_entries_due "
-        "ON entries (next_review_at) WHERE next_review_at IS NOT NULL"
-    )
-    return conn
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS ix_entries_due "
+            "ON entries (next_review_at) WHERE next_review_at IS NOT NULL"
+        )
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 # ─── Logging ──────────────────────────────────────────────────────────────────
@@ -100,7 +107,6 @@ def entries_since(seconds_ago: float) -> list[dict]:
             "SELECT * FROM entries WHERE created_at >= ? ORDER BY created_at DESC",
             (cutoff,),
         ).fetchall()
-        cols = [d[0] for d in conn.execute("PRAGMA table_info(entries)").fetchall()]
         cols = [r[1] for r in conn.execute("PRAGMA table_info(entries)").fetchall()]
     return [dict(zip(cols, r)) for r in rows]
 
@@ -124,7 +130,10 @@ def entries_all() -> list[dict]:
 
 
 def due_for_review(limit: int = 5) -> list[dict]:
-    """Spaced-repetition: pull entries whose `next_review_at` is in the past."""
+    """Return at most 100 entries whose next review time is due."""
+    if type(limit) is not int:
+        raise ValueError("Review limit must be an integer")
+    limit = max(0, min(limit, 100))
     now = time.time()
     with _connect() as conn:
         rows = conn.execute(

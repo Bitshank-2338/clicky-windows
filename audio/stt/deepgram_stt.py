@@ -19,7 +19,7 @@ class DeepgramSTT(BaseSTT):
             raise ValueError('Add a Deepgram API key before selecting Deepgram speech recognition')
 
     async def transcribe(self, pcm_bytes: bytes, sample_rate: int = 16000) -> str:
-        wav_bytes = pcm16_to_wav(pcm_bytes, sample_rate)
+        wav_bytes = await asyncio.to_thread(pcm16_to_wav, pcm_bytes, sample_rate)
         headers = {
             "Authorization": f"Token {cfg.deepgram_api_key}",
             "Content-Type": "audio/wav",
@@ -69,8 +69,17 @@ class DeepgramSTT(BaseSTT):
                             if text and on_partial:on_partial(' '.join(finals if value.get('is_final') else finals+[text]))
                 receiver=asyncio.create_task(receive())
                 try:
+                    enhancer = None
                     async for chunk in chunks:
-                        await socket.send_bytes(chunk)
+                        if enhancer is None and chunk and any(chunk):
+                            from audio.enhancement import RNNoiseStream
+                            enhancer = await asyncio.to_thread(RNNoiseStream, sample_rate=16000)
+                        cleaned = await asyncio.to_thread(enhancer.process, chunk) if enhancer else chunk
+                        if cleaned:
+                            await socket.send_bytes(cleaned)
+                    tail = await asyncio.to_thread(enhancer.process, b"", final=True) if enhancer else b""
+                    if tail:
+                        await socket.send_bytes(tail)
                     await socket.send_json({'type':'CloseStream'})
                     await asyncio.wait_for(receiver,timeout=10)
                     return ' '.join(finals).strip()

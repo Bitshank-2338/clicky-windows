@@ -2,7 +2,7 @@
 import numpy as np
 import sounddevice as sd
 
-from audio.capture import SAMPLE_RATE, resample_pcm
+from audio.capture import SAMPLE_RATE
 
 
 def input_devices():
@@ -58,18 +58,49 @@ def open_input_stream(callback, device=None, saved=None):
     last_error = None
     for rate, count in formats:
         stream = None
-        def convert(indata, frames, time_info, status, capture_rate=rate):
+        resampler = None
+        if rate != SAMPLE_RATE:
+            import soxr
+            def new_resampler(capture_rate=rate):
+                return soxr.ResampleStream(capture_rate, SAMPLE_RATE, 1, dtype="float32", quality="HQ", vr=True)
+            resampler = new_resampler()
+        converter = {"resampler": resampler, "input_samples": 0, "output_samples": 0, "last_sample": 0}
+        def convert(indata, frames, time_info, status, capture_rate=rate, state=converter):
             mono = indata
             if mono.ndim == 2:
                 # Some stereo inputs put the microphone only on the right channel.
                 active = np.argmax(np.sum(mono.astype(np.float32) ** 2, axis=0))
                 mono = mono[:, active]
             if capture_rate != SAMPLE_RATE:
-                mono = np.frombuffer(resample_pcm(mono.tobytes(), capture_rate), dtype=np.int16)
+                audio = mono.astype(np.float32) / 32768.0
+                state["input_samples"] += len(audio)
+                mono = (np.clip(state["resampler"].resample_chunk(audio), -1.0, 1.0) * 32767).astype(np.int16)
+                state["output_samples"] += len(mono)
+                if len(mono):
+                    state["last_sample"] = int(mono[-1])
+            if not len(mono):
+                return
             callback(mono.reshape(-1, 1), len(mono), time_info, status)
         try:
             stream = sd.InputStream(device=info['index'], samplerate=rate, channels=count,
                                     dtype='int16', blocksize=rate * 30 // 1000, callback=convert)
+            if resampler is not None:
+                def flush(state=converter, output_callback=callback, make_resampler=new_resampler, capture_rate=rate):
+                    tail = state["resampler"].resample_chunk(np.empty(0, dtype=np.float32), last=True)
+                    tail = (np.clip(tail, -1.0, 1.0) * 32767).astype(np.int16)
+                    expected = round(state["input_samples"] * SAMPLE_RATE / capture_rate)
+                    count = expected - state["output_samples"] - len(tail)
+                    if count > 0:
+                        fill = int(tail[-1]) if len(tail) else state["last_sample"]
+                        tail = np.pad(tail, (0, count), constant_values=fill)
+                    elif count < 0:
+                        tail = tail[:count]
+                    state["resampler"] = make_resampler()
+                    state["input_samples"] = state["output_samples"] = 0
+                    state["last_sample"] = 0
+                    if len(tail):
+                        output_callback(tail.reshape(-1, 1), len(tail), None, None)
+                stream._clicky_flush_resampler = flush
             stream.start()
             return stream, info, warning
         except Exception as exc:
@@ -80,3 +111,12 @@ def open_input_stream(callback, device=None, saved=None):
                 except Exception:
                     pass
     raise OSError(f"Cannot open {info['name']} ({info['host_name']}). Check Windows microphone permissions, mute and exclusive-mode use by other apps. Select Windows default or another driver in Settings. Restart Clicky after removing audio drivers. ({type(last_error).__name__})") from last_error
+
+
+def flush_input_stream(stream):
+    """Pause callbacks before emitting and resetting any buffered resampler tail."""
+    if stream.active:
+        stream.stop()
+    flush = getattr(stream, "_clicky_flush_resampler", None)
+    if flush:
+        flush()

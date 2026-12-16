@@ -1,6 +1,6 @@
 # Clicky for Windows 🔵
 
-**1.6 preview:** original Clicky Sketch and Drive, typed chat/history, offline Windows voice, local jobs/routines, Browser Link, reviewed MCP tools, dictation and narrated recordings. Read [what changed and what still needs live testing](RELEASE-NOTES-1.6.md). Configure these from the panel's **Settings**, **Sketch**, and **Work & routines** controls.
+**[Download Clicky 1.7.3 for Windows](https://github.com/Bitshank-2338/clicky-windows/releases/download/v1.7.3/Setup-Clicky.exe)** · [Release notes and checksum](https://github.com/Bitshank-2338/clicky-windows/releases/tag/v1.7.3) · [Website](https://clicky.foo) · [Issue review](ISSUE-REVIEW.md)
 
 > **An AI teaching companion that lives next to your cursor.**
 > Ask it anything about your screen — it points, explains, and guides you step-by-step, like a real tutor sitting beside you.
@@ -55,21 +55,21 @@ The blue triangle sits **35 px right / 25 px below** your real cursor. When you 
 
 ### 👁️ Screen Aware
 - Full multi-monitor screenshot on every query
-- Describes only what it sees — never hallucinates
+- Supplies screen context to the selected model; descriptions and coordinates can still be mistaken
 - Detects active window title for per-app memory
 
-### 🎯 Pixel-Perfect Pointing
+### 🎯 Screen Pointing
 - **Two-stage grid locator** works with *any* vision LLM — Claude, Copilot, OpenAI, Gemini, Ollama, LM Studio
 - Stage 1: draws a numbered 12×8 grid on the screenshot, the LLM picks a cell
 - Stage 2: zooms into that cell and runs a 6×6 fine-grid pass for sub-cell precision
 - Bezier arc flight with configurable teacher pace
 - Pulsing highlight ring + speech bubble label on the target
-- Works on any DPI scale (4K, HiDPI, multi-monitor setups)
+- Per-monitor scaling for HiDPI and mixed display layouts. See [hardware verification limits](ISSUE-REVIEW.md).
 
 ### 🧑‍🏫 Real Tutor Behaviour
 - **Locate queries** → points + 1-sentence explanation (no generic text directions)
 - **Multi-step tasks** → breaks into steps, says "Say 'next' when ready"
-- **"Next" / "Continue"** → advances the lesson without a new LLM call
+- **"Next" / "Continue"** → captures the current screen and asks the model for the next step
 - **"Repeat"** → replays the last answer via TTS without re-querying
 - **"Stop" / "Cancel"** → cancels generation instantly
 
@@ -77,14 +77,15 @@ The blue triangle sits **35 px right / 25 px below** your real cursor. When you 
 - DuckDuckGo HTML scrape + concurrent page fetch — **no API key needed**
 - Optional Tavily upgrade for deeper results
 - Responses grounded in today's data with `[1]`, `[2]` citations
-- Always knows today's date — never gives stale answers
+- Includes today's date in the prompt; search availability and source freshness still matter
 
 ### 🔄 Multi-Provider LLM (Runtime Switching)
 
 | Provider | How to unlock |
 |---|---|
 | **Claude** (Anthropic) — default `claude-sonnet-5-5` | Tray → Setup & Diagnostics → API Keys… (or `ANTHROPIC_API_KEY` in `.env`) |
-| **OpenAI** — default `gpt-6-sol` | Tray → Setup & Diagnostics → API Keys… (or `OPENAI_API_KEY` in `.env`) |
+| **OpenAI** — current model catalogue | Tray → Setup & Diagnostics → API Keys… (or `OPENAI_API_KEY` in `.env`) |
+| **Custom OpenAI-compatible chat** | API Keys → Custom OpenAI-compatible server. Enter the base URL, exact model ID and optional server key. Clear the URL to switch back to OpenAI. |
 | **GitHub Copilot** | Free for students — device-flow login via tray |
 | **Gemini** — default `gemini-3.8-flash` | Tray → Setup & Diagnostics → API Keys… (or `GOOGLE_API_KEY` in `.env`) |
 | **Ollama** (local) | Run `ollama serve` — free, always available |
@@ -95,10 +96,11 @@ Priority chain (auto-detected): **Claude → OpenAI → Copilot → Gemini → O
 Switch mid-session from the system tray — takes about a second, no restart needed.
 
 ### 📋 Live Model Lists (Auto-Refreshed)
-- Claude, OpenAI, Gemini: live model list fetched from vendor APIs, **24-hour cache** — a new release shows up within a day
+- Claude, OpenAI, Gemini: the selected provider's model list is refreshed from its API with a **24-hour cache**; manual refresh is available
 - Lists are ordered newest-first with the recommended default on top. The first entry is the model Clicky starts on, so the default is a deliberate choice per provider: the fast, vision-capable tier of the newest generation
-- Only models that can actually hold a conversation are listed: OpenAI's deprecated and Responses-only models, and Gemini's image / speech / live-audio models, are filtered out
-- GitHub Copilot: live `/models` endpoint, each model verified with a real request, **6-hour cache**
+- Known retired and incompatible models are filtered. A provider listing does not guarantee that your account can run every listed model; unavailable selections produce a visible error
+- GitHub Copilot: account `/models` catalogue with a **6-hour cache**. Catalogue refresh never sends paid test prompts
+- Offline cloud fallbacks are marked as unverified. Ollama choices come from installed tags and actual model capabilities, rather than a list of suggested downloads
 - Your selection survives a background refresh
 - Reasoning models (GPT-5+, o-series, Claude 5, Gemini 3) are set to low effort so spoken answers start quickly instead of waiting on hidden thinking
 
@@ -112,6 +114,8 @@ Switch mid-session from the system tray — takes about a second, no restart nee
 | **Edge TTS** | Internet neural voices (optional) | None |
 
 ### 🗣️ Multi-Provider STT
+
+Microphone recordings retain their original speech by default, with safe gain handling. Local Silero voice activity detection rejects recordings without speech before acting on a transcript. The installer excludes the experimental filter. In source runs, [RNNoise](https://github.com/pengzhendong/pyrnnoise) is opt-in under **Settings → Voice → Experimental noise reduction**: a real laptop-microphone test showed that it can turn recognizable words into unrelated text. Continuous sample-rate conversion and a final-buffer flush preserve the capture's final samples. Recognition can still mishear words; inspect the transcript when accuracy matters.
 
 | Provider | Speed | Key needed |
 |---|---|---|
@@ -129,7 +133,7 @@ Switch mid-session from the system tray — takes about a second, no restart nee
 - Every Q&A automatically logged to a local SQLite database
 - Ask **"what did we cover today?"** → summary of today's session
 - Ask **"what did we cover this week?"** → weekly digest
-- **SM-2 spaced repetition** — Clicky reminds you to review topics at optimal intervals (1 → 3 → 7 → 14 → 30 → 60 → 120 days)
+- **Fixed-interval review schedule** — due questions use intervals of 1 → 3 → 7 → 14 → 30 → 60 → 120 days; this is not the SM-2 algorithm
 - Say **"quiz me on what I should review"** → flashcard session from your journal
 - Journal stored at `%LOCALAPPDATA%\Clicky\journal.db`
 
@@ -210,17 +214,17 @@ Create your own voice triggers — no pull request needed:
 # ~/.clicky/skills/my_skill.py
 import asyncio
 
+async def open_calc(manager, transcript: str) -> str:
+    import subprocess
+    subprocess.Popen(["calc.exe"])
+    return "Opening calculator for you."
+
 SKILL = {
     "name": "open_calculator",
     "trigger": r"(open|launch|start) calculator",
     "description": "Opens Windows Calculator",
     "handler": open_calc,
 }
-
-async def open_calc(transcript: str, manager) -> str:
-    import subprocess
-    subprocess.Popen("calc.exe")
-    return "Opening calculator for you."
 ```
 
 Place skill files in `~/.clicky/skills/` — Clicky auto-loads them on startup.
@@ -286,9 +290,9 @@ WHISPERCPP_MODEL=base
 ### 4. GitHub Copilot (free for students)
 ```
 Tray → Model → Sign in to GitHub Copilot…
-→ visit github.com/login/device → enter the code shown in the terminal
+→ visit github.com/login/device → enter the code shown in the Clicky panel
 ```
-Token cached at `%LOCALAPPDATA%\Clicky\github_token.json`. Default model: `gpt-4o-mini` (free tier).
+Sign-in uses the protected per-user credential store, with migration from legacy `github_token.json`. The default comes from your account’s current model catalogue; plan access and quota vary.
 
 ### 5. Run
 ```bash
@@ -399,7 +403,7 @@ main.py
   │     ├── screen.capture      # multi-monitor JPEG (physical px + DPI metadata)
   │     ├── tutor.py            # classifiers, privacy guard, window detection
   │     ├── tutor_features/
-  │     │     ├── journal.py          # SQLite Q&A log + SM-2 spaced repetition
+  │     │     ├── journal.py          # SQLite Q&A log + fixed-interval review
   │     │     ├── pdf_context.py      # PDF/DOCX/TXT text extraction
   │     │     ├── ocr.py              # Tesseract OCR fallback
   │     │     ├── code_mode.py        # IDE detection + code prompt addendum
@@ -486,7 +490,7 @@ clicky-windows/
 │   └── capture.py               # multi-monitor JPEG + DPI metadata
 │
 ├── tutor_features/
-│   ├── journal.py               # SQLite Q&A log + SM-2 spaced repetition
+│   ├── journal.py               # SQLite Q&A log + fixed-interval review
 │   ├── pdf_context.py           # PDF/DOCX/TXT extraction
 │   ├── ocr.py                   # Tesseract OCR fallback
 │   ├── code_mode.py             # IDE detection + code prompt addendum
@@ -526,6 +530,9 @@ clicky-windows/
 |---|---|---|
 | `ANTHROPIC_API_KEY` | — | Claude LLM + Computer Use pointing |
 | `OPENAI_API_KEY` | — | OpenAI LLM (GPT-6 / GPT-5 / o-series) + Whisper STT + OpenAI TTS |
+| `OPENAI_BASE_URL` | — | Custom chat server URL, including any required path such as `/v1` |
+| `OPENAI_DEFAULT_MODEL` | — | Exact model ID required for a custom server |
+| `OPENAI_CUSTOM_API_KEY` | — | Optional custom server key. If you previously put a third-party key in `OPENAI_API_KEY`, move it here and remove it from the OpenAI field before using speech services. |
 | `GOOGLE_API_KEY` | — | Gemini LLM |
 | `DEEPGRAM_API_KEY` | — | Deepgram STT |
 | `ELEVENLABS_API_KEY` | — | ElevenLabs TTS |

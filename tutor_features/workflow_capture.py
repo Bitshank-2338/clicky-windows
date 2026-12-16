@@ -35,6 +35,8 @@ class WorkflowCapture:
         return self._is_running
 
     def start(self) -> bool:
+        if self._is_running:
+            return True
         try:
             from pynput import mouse, keyboard   # type: ignore
         except ImportError:
@@ -72,8 +74,12 @@ class WorkflowCapture:
         from pynput import mouse, keyboard
         self._listener_mouse = mouse.Listener(on_click=on_click)
         self._listener_kb    = keyboard.Listener(on_press=on_press)
-        self._listener_mouse.start()
-        self._listener_kb.start()
+        try:
+            self._listener_mouse.start()
+            self._listener_kb.start()
+        except (OSError, RuntimeError):
+            self.stop()
+            return False
         return True
 
     def stop(self) -> list[dict]:

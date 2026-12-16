@@ -6,9 +6,7 @@ import anthropic
 from ai.base_provider import BaseLLMProvider, Message
 from config import cfg
 
-# "The best combination of speed and intelligence" in Anthropic's lineup, and
-# the newest Sonnet. (Clicky previously defaulted to claude-sonnet-4-6, which
-# is now a legacy model.)
+# The current Anthropic model catalog lists Sonnet 5.5 as active.
 DEFAULT_MODEL = "claude-sonnet-5-5"
 
 MAX_TOKENS = 1024
@@ -25,6 +23,7 @@ _EFFORT_MODELS = re.compile(
     r"(fable|mythos)-"
     r"|opus-(5|4-[5-8])"
     r"|sonnet-(5|4-6)"
+    r"|haiku-5-5"
     r")"
 )
 
@@ -49,6 +48,8 @@ def _friendly_error(e: Exception, model: str) -> str | None:
 class ClaudeProvider(BaseLLMProvider):
 
     def __init__(self, client=None):
+        if client is None and not cfg.anthropic_api_key:
+            raise RuntimeError("Anthropic API key is missing. Add it under Tray → Setup & Diagnostics → API Keys.")
         self._client = client or anthropic.AsyncAnthropic(api_key=cfg.anthropic_api_key)
 
     async def stream_response(

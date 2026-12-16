@@ -3,13 +3,12 @@ Curated registry of Ollama models recommended for Clicky, plus heuristics
 for classifying installed models as vision-capable or text-only.
 
 Why curated:
-    Ollama's library is huge. Most students don't know which models work
-    well for screen-aware AI tutoring. This file is a quality-tested
-    shortlist that gets surfaced in the tray menu under "Pull recommended".
-
-Every entry here was checked against ollama.com's registry (the tag exists and
-carries an image projector), and the recommended defaults were benchmarked on a
-4 GB laptop GPU against a realistic screen — see DEFAULT_VISION_MODEL.
+    Ollama's library is huge. This file is a shortlist of pull suggestions for
+    screen-aware tutoring, surfaced under "Pull recommended". Suggestions are
+    not assertions that a model is installed, compatible with this local Ollama
+    version, or benchmarked on this machine. The local /api/tags and /api/show
+    responses determine installed tags and capabilities; a real request is the
+    final check that the local runtime can load a model.
 """
 
 from __future__ import annotations
@@ -29,7 +28,7 @@ class OllamaRec:
 
 # ─── The default ──────────────────────────────────────────────────────────────
 
-# qwen2.5vl:3b — chosen by measurement, and it beat the newer families.
+# qwen2.5vl:3b — historical Clicky benchmark default; not a runtime guarantee.
 #
 # Benchmarked on a 4 GB laptop GPU and on CPU only, using Clicky's real prompt:
 #
