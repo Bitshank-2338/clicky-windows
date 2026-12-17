@@ -122,6 +122,8 @@ async def _keenable(query: str, max_results: int) -> str:
             KEENABLE_SEARCH_URL,
             json={"query": query, "max_results": max_results},
             headers={"X-API-Key": cfg.keenable_api_key or ""},
+            # Keep the key on the API origin. Only public page GETs may redirect.
+            follow_redirects=False,
             timeout=12,
         )
         r.raise_for_status()
