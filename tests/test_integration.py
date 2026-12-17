@@ -201,6 +201,8 @@ def test_live_transcription_streams_pcm_and_partial_results(monkeypatch):
 
 
 def test_main_wires_all_windows_without_network_or_hooks(qt_app,monkeypatch):
+    from PyQt6.QtCore import Qt
+    from PyQt6.QtTest import QTest
     import main
     import keyboard
     import desktop
@@ -213,6 +215,9 @@ def test_main_wires_all_windows_without_network_or_hooks(qt_app,monkeypatch):
     monkeypatch.setattr(desktop,'foreground',lambda:{'hwnd':123,'pid':0,'title':'Test editor','point':(0,0)})
     monkeypatch.setattr(main.CompanionManager,'start',lambda self:None)
     monkeypatch.setattr(main.CompanionManager,'refresh_ollama_models',lambda self:None)
+    ptt=[]
+    monkeypatch.setattr(main.CompanionManager,'on_hotkey_press',lambda self:ptt.append('pressed'))
+    monkeypatch.setattr(main.CompanionManager,'on_hotkey_release',lambda self:ptt.append('released'))
     import ui.setup_wizard
     monkeypatch.setattr(ui.setup_wizard,'maybe_show_setup_wizard',lambda:None)
     monkeypatch.setattr(qt_app,'exec',lambda:0)
@@ -226,6 +231,12 @@ def test_main_wires_all_windows_without_network_or_hooks(qt_app,monkeypatch):
         assert exit_result.value.code==0
         titles={window.windowTitle() for window in qt_app.topLevelWidgets()}
         assert 'Clicky Settings' in titles and 'Clicky Connections' in titles
+        panel = next(window for window in qt_app.topLevelWidgets() if isinstance(window, main.CompanionPanel))
+        assert created[0]._current_model == (panel._model_combo.currentData() or '')
+        panel.show()
+        QTest.mousePress(panel._ptt_btn,Qt.MouseButton.LeftButton)
+        QTest.mouseRelease(panel._ptt_btn,Qt.MouseButton.LeftButton)
+        assert ptt==['pressed','released']
     finally:
         for instance in created:instance.shutdown();instance._thread.join(timeout=5)
         for widget in qt_app.topLevelWidgets():widget.close()

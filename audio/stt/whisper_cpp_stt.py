@@ -18,6 +18,7 @@ manager can fall back to faster-whisper without crashing.
 from __future__ import annotations
 
 import asyncio
+import threading
 import os
 import tempfile
 import wave
@@ -51,20 +52,32 @@ class WhisperCppSTT(BaseSTT):
         self._Model = Model
         self._model_name = model or DEFAULT_MODEL
         self._model = None  # lazy — first transcribe loads it
+        self._model_lock = threading.Lock()
 
     def _load(self):
+        with self._model_lock:
+            return self._load_locked()
+
+    def _load_locked(self):
         if self._model is None:
             # n_threads = physical cores - 1 (leave one for the UI)
             try:
                 cores = max(1, (os.cpu_count() or 4) - 1)
             except Exception:
                 cores = 4
-            self._model = self._Model(
-                self._model_name,
-                n_threads=cores,
-                print_realtime=False,
-                print_progress=False,
-            )
+            try:
+                self._model = self._Model(
+                    self._model_name,
+                    n_threads=cores,
+                    print_realtime=False,
+                    print_progress=False,
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Could not load whisper.cpp model {self._model_name}. "
+                    "Check internet access for its first download or select Local Whisper "
+                    "in Settings → Voice. You can still type in the panel."
+                ) from exc
         return self._model
 
     async def transcribe(self, pcm_bytes: bytes) -> str:
@@ -77,7 +90,7 @@ class WhisperCppSTT(BaseSTT):
         return await loop.run_in_executor(None, self._sync_transcribe, pcm_bytes)
 
     def _sync_transcribe(self, pcm_bytes: bytes) -> str:
-        # pcm16_to_wav applies noise-gate + auto-gain, then wraps as WAV —
+        # pcm16_to_wav applies optional cleanup and gain, then wraps as WAV —
         # we only need the processed PCM back out, so unwrap the header.
         wav_bytes = pcm16_to_wav(pcm_bytes)
         pcm_bytes = wav_bytes[44:]  # strip standard 44-byte WAV header

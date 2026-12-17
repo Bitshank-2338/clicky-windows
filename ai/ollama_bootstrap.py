@@ -24,6 +24,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Callable, List, Optional
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -31,6 +32,35 @@ from config import cfg
 
 
 OLLAMA_DOWNLOAD_URL = "https://ollama.com/download/OllamaSetup.exe"
+
+
+def normalize_ollama_host(host: str) -> str:
+    """Return a validated Ollama base URL; bare host:port means local HTTP."""
+    value = (host or "").strip()
+    if not value:
+        raise ValueError("Ollama host is empty. Set OLLAMA_HOST to a host URL.")
+    if "://" not in value:
+        value = "http://" + value
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port  # Force validation of malformed ports.
+    except ValueError as exc:
+        raise ValueError("Ollama host must be a valid http:// or https:// URL.") from exc
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Ollama host must be a valid http:// or https:// URL.")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ValueError("Ollama host cannot contain credentials, a query, or a fragment.")
+    netloc = parsed.hostname
+    if ":" in netloc:
+        netloc = f"[{netloc}]"
+    if port is not None:
+        netloc += f":{port}"
+    return urlunsplit((parsed.scheme.lower(), netloc, parsed.path.rstrip("/"), "", ""))
+
+
+def _is_local_ollama_host(host: str) -> bool:
+    name = (urlsplit(normalize_ollama_host(host)).hostname or "").lower()
+    return name == "localhost" or name.endswith(".localhost") or name in {"127.0.0.1", "::1"}
 
 # Default models we recommend for the free tier. Kept small so the
 # download finishes in a reasonable time on a typical home connection.
@@ -46,7 +76,10 @@ from ai.ollama_models_registry import (   # noqa: E402
 
 def is_ollama_running(timeout: float = 1.5) -> bool:
     """Return True if the Ollama HTTP server is reachable."""
-    base = cfg.ollama_host.rstrip("/")
+    try:
+        base = normalize_ollama_host(cfg.ollama_host)
+    except ValueError:
+        return False
     try:
         r = httpx.get(f"{base}/api/tags", timeout=timeout)
         return r.status_code == 200
@@ -104,7 +137,7 @@ def start_ollama_server() -> bool:
 
     # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP — outlives Clicky and never
     # shows a console window.
-    creationflags = 0x00000008 | 0x00000200
+    creationflags = 0x00000008 | 0x00000200 | 0x08000000
     try:
         subprocess.Popen(
             cmd,
@@ -127,6 +160,11 @@ def ensure_ollama_running(timeout: float = 25.0) -> bool:
     """
     if is_ollama_running():
         return True
+    try:
+        if not _is_local_ollama_host(cfg.ollama_host):
+            return False
+    except ValueError:
+        return False
     if not is_ollama_installed():
         return False
     if not start_ollama_server():
@@ -136,7 +174,10 @@ def ensure_ollama_running(timeout: float = 25.0) -> bool:
 
 def list_installed_models() -> List[str]:
     """Return the list of model tags installed locally. Empty list if Ollama is off."""
-    base = cfg.ollama_host.rstrip("/")
+    try:
+        base = normalize_ollama_host(cfg.ollama_host)
+    except ValueError:
+        return []
     try:
         r = httpx.get(f"{base}/api/tags", timeout=3.0)
         r.raise_for_status()
@@ -175,7 +216,10 @@ def pull_model(
 
     Returns True when the pull finishes successfully.
     """
-    base = cfg.ollama_host.rstrip("/")
+    try:
+        base = normalize_ollama_host(cfg.ollama_host)
+    except ValueError:
+        return False
     payload = {"name": name, "stream": True}
 
     try:

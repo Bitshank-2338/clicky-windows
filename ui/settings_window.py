@@ -57,21 +57,25 @@ class SettingsWindow(QWidget):
         self.provider.setCurrentIndex(max(0,self.provider.findData(setting('tts_provider','auto'))))
         voice.addRow("Speech provider",self.provider)
         self.transcription = QComboBox()
-        for label,value in (("Automatic",''),("Local Whisper",'faster_whisper'),("Local whisper.cpp",'whisper_cpp'),("Deepgram — internet",'deepgram'),("OpenAI Whisper — internet",'openai')):
+        for label,value in (("Automatic",''),("Local Whisper",'faster_whisper'),("Local whisper.cpp",'whisper_cpp'),("Deepgram — internet",'deepgram'),("OpenAI transcription — internet",'openai')):
             self.transcription.addItem(label,value)
         import os
         self.transcription.setCurrentIndex(max(0,self.transcription.findData(os.getenv('CLICKY_STT',''))))
         voice.addRow("Speech recognition",self.transcription)
+        from audio.enhancement import CLEANUP_AVAILABLE
+        self.speech_cleanup = QCheckBox("Experimental noise reduction (RNNoise)")
+        self.speech_cleanup.setChecked(CLEANUP_AVAILABLE and bool(setting('speech_cleanup', False)))
+        self.speech_cleanup.setToolTip("Off by default: this filter can change speech enough to produce unrelated words. Enable only after comparing recognition with your microphone.")
+        if CLEANUP_AVAILABLE:
+            voice.addRow(self.speech_cleanup)
         self.voice_name = QLineEdit(setting('voice' if cfg.tts_provider()=='sapi' else 'voice_'+cfg.tts_provider(),''))
+        self.provider.currentIndexChanged.connect(self._load_voice_name)
         self.voice_name.setPlaceholderText("Installed Windows voice, Edge name, or provider voice ID")
         voice.addRow("Voice (blank uses default)",self.voice_name)
         self.rate = QSpinBox()
         self.rate.setRange(-10,10)
         self.rate.setValue(setting('speech_rate',0))
         voice.addRow("Speech speed",self.rate)
-        self.captions = QCheckBox("Show narration captions")
-        self.captions.setChecked(setting('captions',True))
-        voice.addRow(self.captions)
         save_voice = QPushButton("Apply voice settings")
         save_voice.clicked.connect(self.save_voice)
         voice.addRow(save_voice)
@@ -264,6 +268,10 @@ class SettingsWindow(QWidget):
         except (OSError,ValueError) as exc:
             QMessageBox.warning(self,"Could not save settings",str(exc))
 
+    def _load_voice_name(self):
+        selected = cfg.tts_provider(self.provider.currentData())
+        self.voice_name.setText(setting('voice' if selected == 'sapi' else 'voice_'+selected, ''))
+
     def save_voice(self):
         def save():
             self.manager.stop()
@@ -279,7 +287,7 @@ class SettingsWindow(QWidget):
             os.environ['CLICKY_STT'] = stt
             self.manager._stt = None
             set_setting('speech_rate',self.rate.value())
-            set_setting('captions',self.captions.isChecked())
+            set_setting('speech_cleanup', self.speech_cleanup.isChecked())
             selected = cfg.tts_provider()
             set_setting('voice' if selected == 'sapi' else 'voice_'+selected,self.voice_name.text().strip())
             self.manager._tts = None

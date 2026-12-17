@@ -32,6 +32,7 @@ class LessonRecorder:
     """Headless screen recorder. Markdown transcript built up alongside."""
 
     def __init__(self):
+        self._lifecycle_lock = threading.RLock()
         self._thread: Optional[threading.Thread] = None
         self._stop_evt = threading.Event()
         self._writer = None
@@ -49,6 +50,10 @@ class LessonRecorder:
 
     def start(self) -> Optional[Path]:
         """Begin recording. Returns the output directory or None on failure."""
+        with self._lifecycle_lock:
+            return self._start()
+
+    def _start(self) -> Optional[Path]:
         if self.is_recording:
             return self._out_dir
 
@@ -64,7 +69,7 @@ class LessonRecorder:
         self._out_dir.mkdir(parents=True, exist_ok=True)
 
         with mss.mss() as sct:
-            mon = sct.monitors[1]      # primary
+            mon = self._primary_monitor(sct.monitors)
             w, h = mon["width"], mon["height"]
 
         self._writer = imageio.get_writer(
@@ -91,6 +96,10 @@ class LessonRecorder:
 
     def stop(self) -> Optional[Path]:
         """Stop and flush. Returns the output directory."""
+        with self._lifecycle_lock:
+            return self._stop()
+
+    def _stop(self) -> Optional[Path]:
         if not self.is_recording:
             return None
         self._stop_evt.set()
@@ -159,9 +168,31 @@ class LessonRecorder:
 
     # ── Internal ────────────────────────────────────────────────────────────
 
+    @staticmethod
+    def _primary_monitor(monitors):
+        """Choose the primary physical monitor, matching the overlay window.
+
+        MSS prepends the virtual desktop at index zero. Its remaining monitor
+        order follows Windows enumeration and does not guarantee that the
+        primary display is at index one.
+        """
+        monitors = list(monitors or ())
+        physical = monitors[1:] if len(monitors) > 1 else []
+        if not physical:
+            raise RuntimeError("No physical monitor is available for lesson recording")
+        for monitor in physical:
+            if monitor.get("is_primary") is True:
+                return monitor
+        for monitor in physical:
+            if monitor.get("left") == 0 and monitor.get("top") == 0:
+                return monitor
+        # Preserve historical behavior on platforms without primary metadata
+        # or a screen at the origin.
+        return physical[0]
+
     def _loop(self):
         with mss.mss() as sct:
-            mon = sct.monitors[1]
+            mon = self._primary_monitor(sct.monitors)
             interval = 1.0 / FPS
             next_t = time.monotonic()
             while not self._stop_evt.is_set():

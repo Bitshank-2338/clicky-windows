@@ -1,4 +1,6 @@
 import httpx
+import asyncio
+import logging
 
 from audio.tts.base_tts import BaseTTS
 from audio.playback import play_mp3_async
@@ -13,6 +15,11 @@ class ElevenLabsProvider(BaseTTS):
 
     def __init__(self):
         self._voice_id = cfg.elevenlabs_voice_id or DEFAULT_VOICE_ID
+        self._fallback = None
+
+    def stop(self):
+        if self._fallback:
+            self._fallback.stop()
 
     def set_voice(self, voice):
         import re
@@ -35,9 +42,20 @@ class ElevenLabsProvider(BaseTTS):
             "voice_settings": {"stability": 0.5, "similarity_boost": 0.75},
         }
 
-        async with httpx.AsyncClient(timeout=30) as client:
-            r = await client.post(url, headers=headers, json=payload)
-            r.raise_for_status()
-            audio_bytes = r.content
-
+        if self._fallback:
+            await self._fallback.speak(text)
+            return
+        try:
+            async with httpx.AsyncClient(timeout=30) as client:
+                r = await client.post(url, headers=headers, json=payload)
+                r.raise_for_status()
+                audio_bytes = r.content
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logging.getLogger("clicky.voice").exception("ElevenLabs TTS failed; using Windows speech")
+            from audio.tts.sapi_tts_provider import SapiTTSProvider
+            self._fallback = SapiTTSProvider()
+            await self._fallback.speak(text)
+            return
         await play_mp3_async(audio_bytes)

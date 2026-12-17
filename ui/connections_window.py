@@ -39,11 +39,14 @@ class ConnectionsWindow(QWidget):
         folder = QPushButton('Open extension folder')
         folder.clicked.connect(self.open_extension)
         b.addWidget(folder)
+        clear_uploads = QPushButton('Clear temporary upload copies')
+        clear_uploads.clicked.connect(self.clear_browser_uploads)
+        b.addWidget(clear_uploads)
         self.operation = QComboBox()
-        self.operation.addItems(['snapshot','tabs','open','click','fill','press','scroll','back'])
+        self.operation.addItems(['snapshot','tabs','open','click','fill','press','scroll','back','extract','check','select','upload'])
         b.addWidget(self.operation)
         self.browser_args = QPlainTextEdit('{}')
-        self.browser_args.setPlaceholderText('JSON arguments: ref and epoch from the latest snapshot; text for fill; url for open')
+        self.browser_args.setPlaceholderText('Use tabId, epoch and ref from the latest snapshot; text for fill, value for select, checked for check. Upload asks you to choose files.')
         b.addWidget(self.browser_args)
         execute = QPushButton('Review browser request')
         execute.clicked.connect(self.browser_request)
@@ -142,7 +145,14 @@ class ConnectionsWindow(QWidget):
             self.manager._connector_catalog[self.connection.config['id']] = {'name':self.connection.config['name'],'tools':[{'name':tool.get('name'),'description':tool.get('description','')[:300],'inputSchema':tool.get('inputSchema',{})} for tool in tools]}
 
     def confirm(self,title,value):
-        return QMessageBox.question(self,title,json.dumps(value,ensure_ascii=False,indent=2)[:10000]+'\n\nThis request may change data in your connected service. Run it?',QMessageBox.StandardButton.Yes|QMessageBox.StandardButton.No,QMessageBox.StandardButton.No)==QMessageBox.StandardButton.Yes
+        from PyQt6.QtCore import Qt
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(json.dumps(value, ensure_ascii=True, indent=2)[:10000] + '\n\nThis request may change data in your connected service. Run it?')
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        return box.exec() == QMessageBox.StandardButton.Yes
 
     def call_tool(self):
         try:
@@ -153,13 +163,33 @@ class ConnectionsWindow(QWidget):
                 self.run(self.connection.call(name,arguments))
         except ValueError as exc:QMessageBox.warning(self,'Invalid tool request',str(exc))
 
+    def clear_browser_uploads(self):
+        answer = QMessageBox.question(self, 'Clear upload copies?',
+            'Files attached to browser pages may stop working after their temporary copies are removed. '
+            'Submit or remove those attachments first. Clear the copies and cancel pending browser requests?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        async def clear():
+            import asyncio
+            self.manager._browser.cancel_all()
+            warnings = await asyncio.to_thread(self.manager._browser.clear_uploads)
+            return {'message': 'Upload copies cleared.' if not warnings else 'Some upload copies could not be removed.',
+                    'warnings': warnings}
+        self.run(clear())
+
     def browser_request(self):
         try:
             args = json.loads(self.browser_args.toPlainText())
             if not isinstance(args,dict) or 'operation' in args or 'id' in args:raise ValueError('Use a JSON object of operation arguments')
             operation = self.operation.currentText()
-            if operation in {'snapshot','tabs'} or self.confirm('Review browser request',{'operation':operation,**args}):
-                self.run(self.manager._browser.command(operation,**args))
+            if operation in {'snapshot', 'tabs'}:
+                self.run(self.manager._browser.command(operation, **args))
+            else:
+                proposal = {'kind': 'browser', 'request': {'operation': operation, **args}}
+                self.manager._loop.call_soon_threadsafe(self.manager._publish_external,
+                    proposal, 'Run the browser request I entered in Connections.', 'connections')
         except ValueError as exc:QMessageBox.warning(self,'Invalid browser request',str(exc))
 
     def attach(self):

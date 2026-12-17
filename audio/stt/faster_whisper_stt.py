@@ -1,5 +1,6 @@
 import io
 import asyncio
+import threading
 from typing import Optional
 
 from audio.stt.base_stt import BaseSTT
@@ -7,6 +8,7 @@ from audio.capture import pcm16_to_wav, trim_silence
 from config import cfg
 
 _model_cache = None
+_model_lock = threading.Lock()
 
 
 def wav_to_whisper_input(wav_bytes: bytes):
@@ -31,11 +33,24 @@ def wav_to_whisper_input(wav_bytes: bytes):
 
 def _get_model():
     global _model_cache
-    if _model_cache is None:
-        from faster_whisper import WhisperModel
-        # compute_type="int8" runs on CPU without CUDA; use "float16" if GPU available
-        _model_cache = WhisperModel(cfg.whisper_model, device="cpu", compute_type="int8")
-    return _model_cache
+    with _model_lock:
+        if _model_cache is None:
+            from faster_whisper import WhisperModel
+            # compute_type="int8" runs on CPU without CUDA; use "float16" if GPU available
+            # An installed model should work even when the hub cannot be reached.
+            try:
+                _model_cache = WhisperModel(cfg.whisper_model, device="cpu", compute_type="int8",
+                                            local_files_only=True)
+            except (OSError, RuntimeError, ValueError):
+                try:
+                    _model_cache = WhisperModel(cfg.whisper_model, device="cpu", compute_type="int8")
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Could not load local speech model {cfg.whisper_model}. "
+                        "Check the model name and internet access for the first download, "
+                        "or type your question in the panel."
+                    ) from exc
+        return _model_cache
 
 
 class FasterWhisperSTT(BaseSTT):
@@ -47,7 +62,7 @@ class FasterWhisperSTT(BaseSTT):
 
     async def transcribe(self, pcm_bytes: bytes, sample_rate: int = 16000) -> str:
         pcm_bytes = trim_silence(pcm_bytes)
-        wav_bytes = pcm16_to_wav(pcm_bytes, sample_rate)
+        wav_bytes = await asyncio.to_thread(pcm16_to_wav, pcm_bytes, sample_rate)
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(None, self._run, wav_bytes)
 

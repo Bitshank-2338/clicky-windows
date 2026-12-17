@@ -37,17 +37,20 @@ class MicCapture:
             raise
 
     def stop(self):
-        self._running = False
         if self._stream:
+            stream = self._stream
             try:
-                self._stream.stop()
+                from audio.devices import flush_input_stream
+                flush_input_stream(stream)
             except Exception:
                 pass
+            self._running = False
             try:
-                self._stream.close()
+                stream.close()
             except Exception:
                 pass
             self._stream = None
+        self._running = False
 
     def _callback(self, indata: np.ndarray, frames: int, time_info, status):
         if not self._running:
@@ -61,12 +64,11 @@ class MicCapture:
 
 def apply_noise_gate(pcm_data: bytes, threshold: float = 0.008) -> bytes:
     """
-    Suppresses low-level background noise (fans, hum, AC) by zeroing out
-    blocks quieter than `threshold`, computed per ~30ms block so actual
-    speech isn't affected — only steady background hiss between words.
+    Legacy explicit gate helper. Do not apply this to speech: short quiet
+    consonants and word endings can fall below a fixed block threshold.
     """
     audio = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
-    if len(audio) == 0:
+    if len(audio) == 0 or threshold <= 0:
         return pcm_data
     block = max(1, SAMPLE_RATE * 30 // 1000)  # ~30ms
     out = audio.copy()
@@ -89,7 +91,16 @@ def capture_problem(pcm_data: bytes) -> str:
     return ''
 
 
-def trim_silence(pcm_data: bytes, threshold: float = 0.008, pad_ms: int = 150) -> bytes:
+def has_speech(pcm_data: bytes) -> bool:
+    """Return whether raw 16 kHz mono PCM16 contains a Silero speech segment."""
+    from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+    audio = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
+    options = VadOptions(threshold=0.35, min_speech_duration_ms=100, speech_pad_ms=300)
+    return bool(get_speech_timestamps(audio, vad_options=options, sampling_rate=SAMPLE_RATE))
+
+
+def trim_silence(pcm_data: bytes, threshold: float = 0.008, pad_ms: int = 250) -> bytes:
     """
     Trims leading/trailing silence from a recorded utterance before it goes
     to Whisper — reduces hallucinated/garbled transcriptions caused by
@@ -99,14 +110,15 @@ def trim_silence(pcm_data: bytes, threshold: float = 0.008, pad_ms: int = 150) -
     audio = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
     if len(audio) == 0:
         return pcm_data
-    block = max(1, SAMPLE_RATE * 30 // 1000)
-    n_blocks = len(audio) // block
-    if n_blocks == 0:
+    if len(audio) * 1000 // SAMPLE_RATE < 30:
         return pcm_data
-    is_speech = [
-        float(np.sqrt(np.mean(audio[i * block:(i + 1) * block] ** 2))) > threshold
-        for i in range(n_blocks)
-    ]
+    block = max(1, SAMPLE_RATE * 30 // 1000)
+    levels = [float(np.sqrt(np.mean(audio[i:i + block] ** 2)))
+              for i in range(0, len(audio), block)]
+    # A fixed 0.008 threshold erased quiet speech; scale it down for quiet
+    # recordings while retaining an absolute floor for ordinary room noise.
+    active_threshold = max(2.0 / 32768.0, min(threshold, max(levels) * 0.12))
+    is_speech = [level > active_threshold for level in levels]
     if not any(is_speech):
         return pcm_data  # all silence — let caller decide (e.g. skip/re-record)
     first = next(i for i, s in enumerate(is_speech) if s)
@@ -120,24 +132,32 @@ def trim_silence(pcm_data: bytes, threshold: float = 0.008, pad_ms: int = 150) -
 
 def resample_pcm(pcm_data: bytes, from_rate: int, to_rate: int = SAMPLE_RATE) -> bytes:
     """
-    Linear-interpolation resample (no scipy dependency). Used when a mic's
-    native sample rate isn't 16kHz and the device can't be opened directly
-    at 16kHz — keeps Whisper input consistent regardless of mic hardware.
+    Band-limited sample-rate conversion for devices that cannot open at 16 kHz.
     """
+    if from_rate <= 0 or to_rate <= 0:
+        raise ValueError("sample rates must be positive")
+    if len(pcm_data) % 2:
+        raise ValueError("PCM16 audio must contain complete 16-bit samples")
     if from_rate == to_rate:
         return pcm_data
-    audio = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32)
-    duration = len(audio) / from_rate
-    n_out = int(duration * to_rate)
-    if n_out <= 0:
+    audio = np.frombuffer(pcm_data, dtype=np.int16).astype(np.float32) / 32768.0
+    if not len(audio):
         return pcm_data
-    x_old = np.linspace(0, duration, num=len(audio), endpoint=False)
-    x_new = np.linspace(0, duration, num=n_out, endpoint=False)
-    resampled = np.interp(x_new, x_old, audio)
-    return resampled.astype(np.int16).tobytes()
+    n_out = round(len(audio) * to_rate / from_rate)
+    if n_out <= 0:
+        return b""
+    try:
+        import soxr
+        resampled = soxr.resample(audio, from_rate, to_rate, quality="HQ")
+    except Exception as exc:
+        raise RuntimeError("High-quality audio resampling is unavailable.") from exc
+    resampled = np.asarray(resampled[:n_out], dtype=np.float32)
+    if len(resampled) < n_out:
+        resampled = np.pad(resampled, (0, n_out - len(resampled)))
+    return (np.clip(resampled, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
 
 
-def normalize_audio(pcm_data: bytes, target_rms: float = 0.15) -> bytes:
+def normalize_audio(pcm_data: bytes, target_rms: float = 0.12) -> bytes:
     """
     Auto-gain: boosts quiet mics so Whisper gets a consistent volume level.
     Scales int16 PCM so its RMS matches target_rms, capped to avoid clipping.
@@ -147,18 +167,19 @@ def normalize_audio(pcm_data: bytes, target_rms: float = 0.15) -> bytes:
     rms = float(np.sqrt(np.mean(audio ** 2))) if len(audio) else 0.0
     if rms < 1e-4:
         return pcm_data  # silence — nothing to boost
-    gain = min(target_rms / rms, 8.0)  # cap gain to avoid amplifying noise/clipping
+    peak = float(np.max(np.abs(audio)))
+    gain = min(target_rms / rms, 4.0, 0.92 / peak if peak else 1.0)
     boosted = np.clip(audio * gain, -1.0, 1.0)
     return (boosted * 32767).astype(np.int16).tobytes()
 
 
 def pcm16_to_wav(pcm_data: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
-    """Wraps raw PCM16 bytes in a WAV container, after noise-gate and
-    auto-gain normalization. (Silence trimming is applied separately by
+    """Wrap raw PCM16 bytes after RNNoise cleanup and safe gain normalization.
+    (Silence trimming is applied separately by
     callers that record full utterances — see trim_silence — since the
     wake-word path intentionally pads short clips with silence.)"""
-    pcm_data = normalize_audio(pcm_data)
-    pcm_data = apply_noise_gate(pcm_data)
+    from audio.enhancement import enhance_pcm16
+    pcm_data = normalize_audio(enhance_pcm16(pcm_data, sample_rate))
     import struct
     channels = 1
     bits = 16

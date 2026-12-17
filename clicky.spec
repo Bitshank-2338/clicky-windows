@@ -33,6 +33,7 @@ hidden = [
     "ai.ollama_bootstrap",
     "ai.lmstudio_provider",
     "ai.hybrid_pointer",
+    "ai.ui_grounding",
     "ai.figure_detector",
 
     # First-run setup wizard + the API key screen it opens (both imported
@@ -67,9 +68,11 @@ hidden = [
 #    collect_all grabs submodules + data files + binaries + metadata.
 datas, binaries, hiddenimports = [], [], []
 datas.append(("browser_extension", "browser_extension"))
-datas.append(("RELEASE-NOTES-1.6.md", "."))
+datas.append(("RELEASE-NOTES-1.7.3.md", "."))
+datas.append(("THIRD-PARTY-AUDIO.md", "."))
 for pkg in (
     "faster_whisper",
+    "soxr",
     "ctranslate2",
     "tokenizers",
     "edge_tts",
@@ -118,6 +121,7 @@ a = Analysis(
     runtime_hooks=[],
     # Shave size: Clicky never uses these heavy libs.
     excludes=[
+        "pyrnnoise", "audiolab",
         "matplotlib", "scipy", "pandas", "tkinter",
         "notebook", "jupyter", "IPython",
         "torch.distributions", "torch.onnx",

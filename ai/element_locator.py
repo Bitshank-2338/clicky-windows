@@ -2,8 +2,9 @@
 Port of ElementLocationDetector.swift — uses Claude's Computer Use API to find
 the exact pixel coordinate of a UI element the user is asking about.
 
-Only runs when ANTHROPIC_API_KEY is set. Returns (x, y) in the full screenshot's
-original pixel space so the overlay can fly to it.
+Only runs when Claude is the active provider and Computer Use is available.
+Returns (x, y) in the full screenshot's original pixel space so the overlay
+can fly to it.
 """
 
 from __future__ import annotations
@@ -45,8 +46,12 @@ _unavailable_until = 0.0
 
 
 def is_available() -> bool:
-    """True if Computer Use is configured and hasn't recently been refused."""
-    return bool(cfg.anthropic_api_key) and time.monotonic() >= _unavailable_until
+    """True only for an active Claude provider with usable Computer Use."""
+    try:
+        return (cfg.llm_provider() == "claude" and bool(cfg.anthropic_api_key)
+                and time.monotonic() >= _unavailable_until)
+    except Exception:
+        return False
 _BETA_HEADER = "computer-use-2025-11-24"
 
 
@@ -90,6 +95,8 @@ async def detect_element(
     physical_left: int = 0,
     physical_top: int = 0,
     dpi_scale: float = 1.0,
+    logical_left: int | None = None,
+    logical_top: int | None = None,
 ) -> Optional[Detected]:
     """Detect a UI element and return its position in **logical screen
     coordinates** (the same coordinate space Qt's QCursor.pos() uses), with
@@ -99,17 +106,21 @@ async def detect_element(
     its returned coordinate back through:
 
         Computer-Use space  →  downscaled JPEG space  →  physical monitor px
-                            →  + monitor origin  →  logical screen px
+                            →  logical monitor origin + DPI conversion
     """
-    api_key = cfg.anthropic_api_key
-    if not api_key:
+    if not is_available():
         return None
+    api_key = cfg.anthropic_api_key
 
     # Default: assume the JPEG is at native physical resolution
     if physical_width is None:
         physical_width = original_width
     if physical_height is None:
         physical_height = original_height
+    if logical_left is None:
+        logical_left = physical_left
+    if logical_top is None:
+        logical_top = physical_top
 
     tw, th = _pick_resolution(original_width, original_height)
     jpeg_bytes = base64.b64decode(screenshot_jpeg_b64)
@@ -202,8 +213,8 @@ async def detect_element(
 
         # Stage 3: physical → logical (Qt cursor space)
         scale = dpi_scale if dpi_scale > 0 else 1.0
-        lx = int(round(physical_left + px / scale))
-        ly = int(round(physical_top + py / scale))
+        lx = int(round(logical_left + px / scale))
+        ly = int(round(logical_top + py / scale))
         return Detected(x=lx, y=ly, screen_index=screen_index)
 
     return None

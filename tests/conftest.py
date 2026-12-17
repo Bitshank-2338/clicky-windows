@@ -6,6 +6,7 @@ from pathlib import Path
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 _data = tempfile.TemporaryDirectory(prefix="clicky-tests-")
 os.environ["CLICKY_DATA_DIR"] = _data.name
+os.environ["LOCALAPPDATA"] = _data.name
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest

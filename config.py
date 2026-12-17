@@ -3,6 +3,7 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 from dotenv import load_dotenv
 from storage import credentials, setting, set_setting, set_credential
 
@@ -134,6 +135,7 @@ class Config:
     # Alibaba DashScope/Qwen, SiliconFlow, OpenRouter...). Empty = real OpenAI.
     openai_base_url: str = field(default_factory=lambda: os.getenv("OPENAI_BASE_URL", "").strip())
     openai_default_model: str = field(default_factory=lambda: os.getenv("OPENAI_DEFAULT_MODEL", "").strip())
+    openai_custom_api_key: Optional[str] = field(default_factory=lambda: os.getenv("OPENAI_CUSTOM_API_KEY") or None)
     google_api_key: Optional[str] = field(default_factory=lambda: os.getenv("GOOGLE_API_KEY") or os.getenv("GEMINI_API_KEY") or None)
     ollama_host: str = field(default_factory=lambda: os.getenv("OLLAMA_HOST", "http://localhost:11434"))
     # Legacy single-model knob — still respected as a fallback for both slots
@@ -232,7 +234,7 @@ class Config:
             return override
         if self.anthropic_api_key:
             return "claude"
-        if self.openai_api_key:
+        if self.openai_available():
             return "openai"
         try:
             from ai.github_copilot_provider import is_authenticated as _gh_ok
@@ -249,7 +251,7 @@ class Config:
         out = []
         if self.anthropic_api_key:
             out.append("claude")
-        if self.openai_api_key:
+        if self.openai_available():
             out.append("openai")
         try:
             from ai.github_copilot_provider import is_authenticated as _gh_ok
@@ -266,8 +268,8 @@ class Config:
     def set_active_llm(self, name: str) -> None:
         """Runtime switch — next query uses this provider. Persisted to .env."""
         name = name.lower()
-        os.environ["CLICKY_ACTIVE_LLM"] = name
         self._write_env("CLICKY_ACTIVE_LLM", name)
+        os.environ["CLICKY_ACTIVE_LLM"] = name
 
     # ── API key management ───────────────────────────────────────────────
     #
@@ -279,6 +281,7 @@ class Config:
     API_KEY_FIELDS = {
         "ANTHROPIC_API_KEY":  ("anthropic_api_key",  "Anthropic (Claude)"),
         "OPENAI_API_KEY":     ("openai_api_key",     "OpenAI (GPT)"),
+        "OPENAI_CUSTOM_API_KEY": ("openai_custom_api_key", "Custom OpenAI-compatible server"),
         "GOOGLE_API_KEY":     ("google_api_key",     "Google (Gemini)"),
         "ELEVENLABS_API_KEY": ("elevenlabs_api_key", "ElevenLabs (voice)"),
         "DEEPGRAM_API_KEY":   ("deepgram_api_key",   "Deepgram (speech-to-text)"),
@@ -311,6 +314,49 @@ class Config:
             os.environ.pop(env_var, None)
 
 
+    @staticmethod
+    def validate_openai_endpoint(url: str, model: str) -> str:
+        url = url.strip().rstrip("/")
+        if not url:
+            return ""
+        try:
+            parts = urlsplit(url)
+            valid = (parts.scheme in {"http", "https"} and parts.hostname
+                     and not parts.username and not parts.password
+                     and not parts.query and not parts.fragment)
+            parts.port  # validate numeric port
+        except ValueError:
+            valid = False
+        if not valid or any(c.isspace() for c in url):
+            raise ValueError("Use an http:// or https:// base URL without credentials, query, or fragment.")
+        if not model.strip():
+            raise ValueError("Enter the model ID required by your custom server.")
+        return url
+
+    def openai_available(self) -> bool:
+        if self.openai_base_url:
+            try:
+                return bool(self.validate_openai_endpoint(self.openai_base_url, self.openai_default_model))
+            except ValueError:
+                return False
+        return bool(self.openai_api_key)
+
+    def set_openai_endpoint(self, url: str, model: str, key: str = "") -> None:
+        """Save a custom target and its separate credential; blank URL restores OpenAI."""
+        url = self.validate_openai_endpoint(url, model)
+        model = model.strip() if url else ""
+        # Clear the old host's credential first, so a partially failed save cannot
+        # accidentally deliver it to a newly configured host.
+        if url != self.openai_base_url:
+            self.set_api_key("OPENAI_CUSTOM_API_KEY", "")
+        self._write_env("OPENAI_BASE_URL", url)
+        self.openai_base_url = url
+        os.environ["OPENAI_BASE_URL"] = url
+        self._write_env("OPENAI_DEFAULT_MODEL", model)
+        self.openai_default_model = model
+        os.environ["OPENAI_DEFAULT_MODEL"] = model
+        self.set_api_key("OPENAI_CUSTOM_API_KEY", key if url else "")
+
     def _write_env(self, key: str, value: str) -> None:
         """Persist nonsecret configuration atomically in the per-user directory."""
         if key in self.API_KEY_FIELDS:
@@ -323,8 +369,8 @@ class Config:
         Used when the key behind a pinned provider is removed — otherwise
         llm_provider() keeps naming a provider that can no longer answer.
         """
-        os.environ.pop("CLICKY_ACTIVE_LLM", None)
         self._write_env("CLICKY_ACTIVE_LLM", "")
+        os.environ.pop("CLICKY_ACTIVE_LLM", None)
 
     def stt_provider(self) -> str:
         # Allow explicit override via env (so users can force whisper_cpp etc.)
@@ -344,8 +390,8 @@ class Config:
         except ImportError:
             return "faster_whisper"
 
-    def tts_provider(self) -> str:
-        forced = setting("tts_provider", "auto")
+    def tts_provider(self, preference=None) -> str:
+        forced = setting("tts_provider", "auto") if preference is None else preference
         if forced in {"sapi", "edge_tts", "openai", "elevenlabs"}:
             return forced
         if self.llm_provider() in {"ollama", "lmstudio"}:
@@ -393,11 +439,13 @@ class Config:
         return self.ollama_vision_model if kind == "vision" else self.ollama_text_model
 
     def set_ollama_model(self, kind: str, name: str) -> None:
-        """Runtime switch for vision/text Ollama model. Persists for the session."""
+        """Save the selected installed model before changing the running session."""
         if kind not in ("vision", "text"):
             return
         env_key = "CLICKY_OLLAMA_VISION_MODEL" if kind == "vision" else "CLICKY_OLLAMA_TEXT_MODEL"
-        os.environ[env_key] = (name or "").strip()
+        name = (name or "").strip()
+        self._write_env(env_key, name)
+        os.environ[env_key] = name
         # Mirror onto the dataclass so describe() picks it up immediately
         if kind == "vision":
             self.ollama_vision_model = name

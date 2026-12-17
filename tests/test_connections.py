@@ -14,10 +14,13 @@ def test_browser_refuses_web_origins_and_wrong_pairing():
             async with aiohttp.ClientSession() as client:
                 with pytest.raises(aiohttp.WSServerHandshakeError):
                     await client.ws_connect(url,headers={'Origin':'https://untrusted.example'})
-                socket=await client.ws_connect(url,headers={'Origin':'chrome-extension://'+'a'*32})
+                origin='chrome-extension://abcdefghijklmnopabcdefghijklmnop'
+                from storage import set_credential
+                set_credential('browser_extension_origin',origin)
+                socket=await client.ws_connect(url,headers={'Origin':origin})
                 await socket.send_json({'token':'wrong'})
                 assert (await socket.receive()).type in {aiohttp.WSMsgType.CLOSE,aiohttp.WSMsgType.CLOSED}
-                socket=await client.ws_connect(url,headers={'Origin':'chrome-extension://'+'a'*32})
+                socket=await client.ws_connect(url,headers={'Origin':origin})
                 await socket.send_json({'token':pairing_token()})
                 assert (await socket.receive_json())['connected']
                 task=asyncio.create_task(bridge.command('snapshot'))

@@ -13,10 +13,12 @@ No API key is required for local use; LM Studio ignores the field.
 
 import json
 from typing import AsyncIterator, List
+from urllib.parse import urlsplit
 
 import httpx
 
 from ai.base_provider import BaseLLMProvider, Message
+from ai.ollama_bootstrap import normalize_ollama_host
 from config import cfg
 
 
@@ -32,7 +34,12 @@ class LMStudioProvider(BaseLLMProvider):
     """
 
     def __init__(self):
-        self._base = cfg.lmstudio_host.rstrip("/")
+        try:
+            base = normalize_ollama_host(cfg.lmstudio_host)
+        except ValueError as exc:
+            raise ValueError("LM Studio host must be a valid http:// or https:// URL.") from exc
+        self._base = base if urlsplit(base).path.rstrip("/").endswith("/v1") else base + "/v1"
+        self._api_base = self._base[:-3].rstrip("/")
         self._model = cfg.lmstudio_model
         self._client = httpx.AsyncClient(
             timeout=120,
@@ -51,7 +58,15 @@ class LMStudioProvider(BaseLLMProvider):
         system_prompt: str,
         model: str | None = None,
     ) -> AsyncIterator[str]:
-        chosen = model or self._model or "local-model"
+        chosen = model or self._model
+        if not chosen:
+            models = await self.list_models()
+            if not models:
+                raise RuntimeError(
+                    "LM Studio has no loaded model. Open LM Studio → Developer tab, "
+                    "start the server, and load a model."
+                )
+            chosen = models[0]
 
         messages = [{"role": "system", "content": system_prompt}]
         for msg in history:
@@ -87,6 +102,14 @@ class LMStudioProvider(BaseLLMProvider):
                         f"{self._base}. Open LM Studio → Developer tab → "
                         "Start Server, and make sure a model is loaded."
                     )
+                if response.status_code == 400:
+                    body = (await response.aread()).decode("utf-8", "replace")
+                    if "model" in body.lower():
+                        raise RuntimeError(
+                            f"LM Studio rejected model '{chosen}'. Check the model ID "
+                            "shown by the server's /v1/models endpoint and load that model."
+                        )
+                    raise RuntimeError(f"LM Studio rejected the request: {body[:300]}")
                 response.raise_for_status()
                 async for line in response.aiter_lines():
                     if not line.strip() or not line.startswith("data:"):
@@ -119,7 +142,27 @@ class LMStudioProvider(BaseLLMProvider):
         try:
             r = await self._client.get(f"{self._base}/models", timeout=5)
             data = r.json()
-            return [m["id"] for m in data.get("data", [])]
+            return [m["id"] for m in data.get("data", []) if m.get("id")]
         except Exception:
             return []
+
+    async def supports_images(self, model: str | None = None) -> bool:
+        """Return vision capability only when LM Studio confirms the selected loaded model."""
+        try:
+            chosen = model
+            if not chosen:
+                available = await self.list_models()
+                chosen = available[0] if available else None
+            if not chosen:
+                return False
+            response = await self._client.get(f"{self._api_base}/api/v1/models", timeout=5)
+            response.raise_for_status()
+            models = response.json().get("models", [])
+            return any(
+                instance.get("id") == chosen and entry.get("capabilities", {}).get("vision") is True
+                for entry in models
+                for instance in entry.get("loaded_instances", [])
+            )
+        except Exception:
+            return False
 

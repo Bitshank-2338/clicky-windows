@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<input id="upload" type="file">
+<button id="read">Read selected file</button>
+<output id="result"></output>
+<script>
+document.querySelector('#read').addEventListener('click', async () => {
+  await new Promise(resolve => setTimeout(resolve, 50));
+  try {
+    document.querySelector('#result').textContent = await document.querySelector('#upload').files[0].text();
+  } catch (error) {
+    document.querySelector('#result').textContent = error.name;
+  }
+});
+</script>
