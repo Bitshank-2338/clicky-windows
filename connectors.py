@@ -44,8 +44,9 @@ def _decode_response(response):
 
 
 class MCPConnection:
-    def __init__(self,config):
+    def __init__(self,config,headers=None):
         self.config = config
+        self.headers = dict(headers or {})
         self._session = None
         self._number = 0
         self.tools = []
@@ -58,12 +59,7 @@ class MCPConnection:
             payload['id'] = request_id
         if params is not None:
             payload['params'] = params
-        token = credentials().get('connector_'+self.config['id'],'')
-        headers = {'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-06-18'}
-        if token:
-            headers['Authorization'] = 'Bearer '+token
-        if self._session:
-            headers['Mcp-Session-Id'] = self._session
+        headers = self._headers()
         async with asyncio.timeout(30), httpx.AsyncClient(timeout=30,follow_redirects=False) as client:
             async with client.stream('POST',self.config['url'],headers=headers,json=payload) as response:
                 response.raise_for_status()
@@ -95,6 +91,28 @@ class MCPConnection:
         if 'error' in value:
             raise RuntimeError(str(value['error'].get('message','Connector rejected the request')))
         return value.get('result')
+
+    def _headers(self):
+        # Built-in connections have no id and therefore never read a stored token.
+        token = credentials().get('connector_'+self.config['id'],'') if self.config.get('id') else ''
+        headers = {**self.headers,'Accept':'application/json, text/event-stream','MCP-Protocol-Version':'2025-06-18'}
+        if token:
+            headers['Authorization'] = 'Bearer '+token
+        if self._session:
+            headers['Mcp-Session-Id'] = self._session
+        return headers
+
+    async def close(self):
+        """Best-effort end of the server session. Never raises."""
+        if not self._session:
+            return
+        headers = self._headers()
+        self._session = None
+        try:
+            async with asyncio.timeout(5), httpx.AsyncClient(timeout=5,follow_redirects=False) as client:
+                await client.delete(self.config['url'],headers=headers)
+        except Exception:
+            pass
 
     async def connect(self):
         from updates import VERSION
