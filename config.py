@@ -403,6 +403,9 @@ class Config:
         return "sapi"
 
     def search_provider(self) -> str:
+        # Parallel needs no key, so it is only ever chosen explicitly.
+        if os.getenv("CLICKY_SEARCH_PROVIDER", "").strip().lower() == "parallel":
+            return "parallel"
         if self.tavily_api_key:
             return "tavily"
         if self.keenable_api_key:

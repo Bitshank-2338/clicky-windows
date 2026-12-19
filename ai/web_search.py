@@ -10,13 +10,18 @@ Strategy (free path, no API key required):
 If TAVILY_API_KEY is set, Tavily's deep-search is used instead (higher
 signal-to-noise, faster, cleaner summaries). If only KEENABLE_API_KEY is
 set, Keenable search replaces the DuckDuckGo step and the same page fetch
-runs on its result URLs. Any failure falls back to the free path.
+runs on its result URLs. CLICKY_SEARCH_PROVIDER=parallel uses Parallel's
+free keyless MCP web_search instead. Any failure falls back to the free path.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import re
+import time
+from email.utils import parsedate_to_datetime
 from html import unescape
 from typing import List, Tuple
 from urllib.parse import quote_plus, unquote, urlparse, parse_qs
@@ -25,6 +30,7 @@ import httpx
 
 from config import cfg
 
+_log = logging.getLogger(__name__)
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -57,6 +63,15 @@ async def search(query: str, max_results: int = MAX_PAGES) -> str:
                 return result
         except Exception:
             pass  # fall through to free path
+    elif provider == "parallel":
+        if _parallel_request(query) is None:
+            return ""
+        try:
+            result = await _parallel(query, max_results)
+            if result:
+                return result
+        except Exception as exc:
+            _log.warning("Parallel search unavailable (%s); using the free path", type(exc).__name__)
 
     return await _free_deep_search(query, max_results)
 
@@ -146,6 +161,129 @@ async def _keenable(query: str, max_results: int) -> str:
             continue
         title = (hit.get("title") or "").strip()
         parts.append(f"[{i}] {title} — {hit['url']}\n{body}")
+
+    return _truncate("\n\n".join(parts), OVERALL_CHAR_BUDGET)
+
+
+# ── Parallel (optional keyless path) ──────────────────────────────────────────
+
+PARALLEL_MCP_URL = "https://mcp.parallel.ai/mcp"
+PARALLEL_TIMEOUT = 15.0
+_parallel_retry_at = 0.0            # monotonic time set by a 429 Retry-After
+
+_SITE_RE = re.compile(r"(?<!\S)site:(\S*)", re.IGNORECASE)
+_DOMAIN_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}")
+_WORD_RE = re.compile(r"\w+(?:[.+#'’-]\w+)*[+#]*")
+
+
+def _parallel_user_agent() -> str:
+    from updates import VERSION
+    return f"Clicky-Windows/{VERSION}"
+
+
+def _parallel_request(query: str) -> tuple[str, list[str], str | None] | None:
+    """Objective, 1-3 keyword queries of 3-6 words, and an optional site domain."""
+    domain = None
+    for match in _SITE_RE.finditer(query):
+        host = (urlparse("//" + match.group(1)).hostname or "").rstrip(".")
+        if _DOMAIN_RE.fullmatch(host):
+            domain = host
+            break
+    words = _WORD_RE.findall(_SITE_RE.sub(" ", query))
+    if not words and not domain:
+        return None
+    keywords = [w for w in words if w.lower() not in _STOPWORDS] or words
+    site = [f"site:{domain}"] if domain else []
+    size = 6 - len(site)
+
+    if not keywords:
+        name = domain.removeprefix("www.").split(".")[0]
+        return f"Find pages on {domain}.", [f"site:{domain} {name} overview"], domain
+
+    chunks = [keywords[i:i + size] for i in range(0, len(keywords), size)][:3]
+    if len(chunks) > 1 and len(chunks[-1]) < 3:
+        chunks[-1] = keywords[:len(chunks) * size][-size:]
+    queries: list[str] = []
+    for chunk in chunks:
+        padding = ["overview", "explained"][:max(0, 3 - len(site) - len(chunk))]
+        text = " ".join(site + chunk + padding)
+        if text not in queries:
+            queries.append(text)
+
+    if len(words) <= 2:
+        objective = f"Find general information about {' '.join(words)}."
+    else:
+        objective = " ".join(_SITE_RE.sub(" ", query).split())[:500]
+    if domain:
+        objective = objective.rstrip(".?!") + f". Only use pages from {domain}."
+    return objective, queries, domain
+
+
+def _retry_after(value: str | None) -> float:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        try:
+            seconds = parsedate_to_datetime(value).timestamp() - time.time()
+        except Exception:
+            seconds = 60.0
+    return min(max(seconds, 1.0), 600.0)
+
+
+async def _parallel(query: str, max_results: int) -> str:
+    global _parallel_retry_at
+    request = _parallel_request(query)
+    if request is None:
+        return ""
+    if time.monotonic() < _parallel_retry_at:
+        raise RuntimeError("Parallel asked Clicky to wait before searching again")
+    objective, queries, domain = request
+
+    from connectors import MCPConnection
+    connection = MCPConnection(
+        {"url": PARALLEL_MCP_URL, "name": "Parallel"},
+        headers={"User-Agent": _parallel_user_agent()},
+    )
+    try:
+        async with asyncio.timeout(PARALLEL_TIMEOUT):
+            result = await connection.call(
+                "web_search", {"objective": objective, "search_queries": queries},
+            )
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 429:
+            _parallel_retry_at = time.monotonic() + _retry_after(
+                exc.response.headers.get("Retry-After"))
+        raise
+    finally:
+        await connection.close()
+    return _format_parallel(result, max_results, domain)
+
+
+def _format_parallel(result, max_results: int, domain: str | None) -> str:
+    if not isinstance(result, dict) or result.get("isError"):
+        raise RuntimeError("Parallel web_search returned an error")
+    data = result.get("structuredContent")
+    if not isinstance(data, dict):
+        text = next((c.get("text") for c in result.get("content") or []
+                     if isinstance(c, dict) and c.get("type") == "text"), "")
+        data = json.loads(text) if text else {}
+
+    parts: list[str] = []
+    for row in data.get("results") or []:
+        url = row.get("url") if isinstance(row, dict) else None
+        if not isinstance(url, str) or urlparse(url).scheme not in ("http", "https"):
+            continue
+        host = (urlparse(url).hostname or "").lower()
+        if domain and host != domain and not host.endswith("." + domain):
+            continue
+        excerpts = [e.strip() for e in row.get("excerpts") or [] if isinstance(e, str) and e.strip()]
+        body = "\n".join(excerpts)[:PAGE_CHAR_BUDGET]
+        if not body:
+            continue
+        title = row.get("title") if isinstance(row.get("title"), str) else ""
+        parts.append(f"[{len(parts) + 1}] {title.strip()} — {url}\n{body}")
+        if len(parts) >= max_results:
+            break
 
     return _truncate("\n\n".join(parts), OVERALL_CHAR_BUDGET)
 

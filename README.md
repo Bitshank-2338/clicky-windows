@@ -76,8 +76,13 @@ The blue triangle sits **35 px right / 25 px below** your real cursor. When you 
 ### 🌐 Web Search (Real-Time Data)
 - DuckDuckGo HTML scrape + concurrent page fetch — **no API key needed**
 - Optional Tavily or Keenable upgrade for deeper results
+- Optional keyless [Parallel](https://docs.parallel.ai/integrations/mcp/quickstart) search: set `CLICKY_SEARCH_PROVIDER=parallel`
 - Responses grounded in today's data with `[1]`, `[2]` citations
 - Includes today's date in the prompt; search availability and source freshness still matter
+
+Search only runs when **Settings → General → Allow web searches for current facts** is on, the screen isn't flagged as sensitive, and the question starts with "who is" or "how old is" or says "search", "look up", "latest", "today", "news", "weather" or "price".
+
+**Parallel search (optional, no key).** Add `CLICKY_SEARCH_PROVIDER=parallel` to `.env` (next to `Clicky.exe` in the installed app) and restart. Clicky then calls the `web_search` tool on `https://mcp.parallel.ai/mcp` and uses the returned excerpts directly, without fetching pages. It sends only a search objective and up to three short keyword queries built from your question, plus the app name and version (`Clicky-Windows/<version>` User-Agent). No key, screenshot or chat history is sent. A `site:example.com` restriction is kept and enforced on the results. The free tier is rate-limited. On an error, timeout or HTTP 429 Clicky uses the DuckDuckGo path for that question, and after a 429 it skips Parallel until `Retry-After` has passed. Remove the line (or leave it empty) to go back to the normal Tavily → Keenable → DuckDuckGo order.
 
 ### 🔄 Multi-Provider LLM (Runtime Switching)
 
@@ -273,6 +278,7 @@ ELEVENLABS_VOICE_ID=...
 
 # ── Web Search (optional — falls back to DuckDuckGo) ──
 TAVILY_API_KEY=...
+# CLICKY_SEARCH_PROVIDER=parallel   # free keyless Parallel search instead
 
 # ── Ollama (local AI) ──
 OLLAMA_HOST=http://localhost:11434
@@ -329,7 +335,7 @@ Clicky has **two Ollama model slots**: a vision model for screen-aware questions
 | Text | `llama3.2:3b` | 2 GB | Fastest text-only model |
 | Text | `mistral:7b` | 4 GB | General Q&A |
 
-**Limitations vs. paid providers:** slower responses, web search uses DuckDuckGo only.
+**Limitations vs. paid providers:** slower responses, web search uses DuckDuckGo unless you opt in to keyless Parallel search (`CLICKY_SEARCH_PROVIDER=parallel`).
 
 ---
 
@@ -539,6 +545,7 @@ clicky-windows/
 | `ELEVENLABS_VOICE_ID` | — | Your ElevenLabs voice clone ID |
 | `TAVILY_API_KEY` | — | Tavily search (upgrades DuckDuckGo) |
 | `KEENABLE_API_KEY` | — | Keenable search (upgrades DuckDuckGo; Tavily wins if both are set) |
+| `CLICKY_SEARCH_PROVIDER` | *(empty)* | `parallel` uses Parallel's free, rate-limited keyless search, even when a Tavily or Keenable key is set. Empty keeps the key-based order |
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama server URL |
 | `OLLAMA_MODEL` | `qwen2.5vl:3b` | Legacy single-model fallback |
 | `OLLAMA_VISION_MODEL` | *(empty → `qwen2.5vl:3b`)* | Ollama model for screen-aware tasks (pointing, describe screen) |
