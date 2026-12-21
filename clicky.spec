@@ -91,6 +91,7 @@ for pkg in (
     "cv2",                      # figure detection for teaching drawings
     # Web search + misc runtime deps added since 1.1.x
     "ddgs",
+    "web_router",               # optional keyless search (CLICKY_SEARCH_PROVIDER=webrouter)
     "imageio",
     "imageio_ffmpeg",
     "pypdf",

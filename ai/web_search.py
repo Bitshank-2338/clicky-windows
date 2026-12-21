@@ -10,7 +10,9 @@ Strategy (free path, no API key required):
 If TAVILY_API_KEY is set, Tavily's deep-search is used instead (higher
 signal-to-noise, faster, cleaner summaries). If only KEENABLE_API_KEY is
 set, Keenable search replaces the DuckDuckGo step and the same page fetch
-runs on its result URLs. Any failure falls back to the free path.
+runs on its result URLs. CLICKY_SEARCH_PROVIDER=webrouter uses keyless
+WebRouter search for the URLs instead, with the same page fetch. Any failure
+falls back to the free path.
 """
 
 from __future__ import annotations
@@ -53,6 +55,13 @@ async def search(query: str, max_results: int = MAX_PAGES) -> str:
     elif provider == "keenable":
         try:
             result = await _keenable(query, max_results)
+            if result:
+                return result
+        except Exception:
+            pass  # fall through to free path
+    elif provider == "webrouter":
+        try:
+            result = await _webrouter(query, max_results)
             if result:
                 return result
         except Exception:
@@ -146,6 +155,55 @@ async def _keenable(query: str, max_results: int) -> str:
             continue
         title = (hit.get("title") or "").strip()
         parts.append(f"[{i}] {title} — {hit['url']}\n{body}")
+
+    return _truncate("\n\n".join(parts), OVERALL_CHAR_BUDGET)
+
+
+# ── WebRouter (optional keyless path) ─────────────────────────────────────────
+
+WEBROUTER_TIMEOUT = 10.0
+
+
+def _webrouter_hits(query: str, max_results: int) -> list[dict]:
+    """Keyless WebRouter search. Provider keys in the environment are ignored."""
+    from web_router import WebRouter  # imported here so the default path never loads it
+
+    with WebRouter(use_environment=False) as router:
+        response = router.search(
+            query, max_results=max_results, timeout=WEBROUTER_TIMEOUT, data_apis=False,
+        )
+    return [
+        {"title": r.title or "", "url": r.url, "snippet": r.description or ""}
+        for r in response.results
+        if r.url
+    ][:max_results]
+
+
+async def _webrouter(query: str, max_results: int) -> str:
+    """WebRouter search for the URLs, then the same page fetch as the free path.
+
+    Falls back to the result snippet when a page can't be fetched.
+    """
+    hits = await asyncio.to_thread(_webrouter_hits, query, max_results)
+    if not hits:
+        return ""
+    async with httpx.AsyncClient(
+        timeout=FETCH_TIMEOUT,
+        headers={"User-Agent": USER_AGENT},
+        follow_redirects=True,
+    ) as client:
+        pages = await asyncio.gather(
+            *[_fetch_text(client, h["url"]) for h in hits],
+            return_exceptions=True,
+        )
+
+    parts: list[str] = []
+    for i, (hit, page) in enumerate(zip(hits, pages), 1):
+        body = "" if isinstance(page, Exception) else (page or "")
+        body = (body.strip() or hit["snippet"].strip())[:PAGE_CHAR_BUDGET]
+        if not body:
+            continue
+        parts.append(f"[{i}] {hit['title'].strip()} — {hit['url']}\n{body}")
 
     return _truncate("\n\n".join(parts), OVERALL_CHAR_BUDGET)
 

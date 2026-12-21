@@ -191,6 +191,8 @@ class Config:
     # Search
     tavily_api_key: Optional[str] = field(default_factory=lambda: os.getenv("TAVILY_API_KEY") or None)
     keenable_api_key: Optional[str] = field(default_factory=lambda: os.getenv("KEENABLE_API_KEY") or None)
+    # Explicit search choice. "webrouter" opts in to keyless WebRouter search.
+    search_provider_choice: str = field(default_factory=lambda: os.getenv("CLICKY_SEARCH_PROVIDER", "").strip().lower())
 
     # App
     # Push-to-talk. Two-key modifier combo — no clash with app shortcuts and
@@ -403,6 +405,8 @@ class Config:
         return "sapi"
 
     def search_provider(self) -> str:
+        if self.search_provider_choice == "webrouter":
+            return "webrouter"
         if self.tavily_api_key:
             return "tavily"
         if self.keenable_api_key:
