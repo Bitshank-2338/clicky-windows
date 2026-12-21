@@ -40,6 +40,9 @@ opencv-python-headless>=4.8.0
 # Web search (DDG anti-bot bypass — handles rotating endpoints/UAs)
 ddgs>=6.0.0
 
+# Optional keyless WebRouter search (CLICKY_SEARCH_PROVIDER=webrouter)
+webrouter>=0.19,<0.20
+
 # Lesson recorder (bundled ffmpeg so users don't need a system install)
 imageio>=2.30.0
 imageio-ffmpeg>=0.4.9
