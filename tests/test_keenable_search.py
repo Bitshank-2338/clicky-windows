@@ -21,6 +21,7 @@ def _patch_client(monkeypatch, handler):
 def test_provider_order(monkeypatch):
     monkeypatch.setattr(cfg, "tavily_api_key", None)
     monkeypatch.setattr(cfg, "keenable_api_key", None)
+    monkeypatch.setattr(cfg, "firecrawl_api_key", None)
     assert cfg.search_provider() == "duckduckgo"
     monkeypatch.setattr(cfg, "keenable_api_key", "k")
     assert cfg.search_provider() == "keenable"

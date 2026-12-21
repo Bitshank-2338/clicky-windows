@@ -10,7 +10,9 @@ Strategy (free path, no API key required):
 If TAVILY_API_KEY is set, Tavily's deep-search is used instead (higher
 signal-to-noise, faster, cleaner summaries). If only KEENABLE_API_KEY is
 set, Keenable search replaces the DuckDuckGo step and the same page fetch
-runs on its result URLs. Any failure falls back to the free path.
+runs on its result URLs. If only FIRECRAWL_API_KEY is set, Firecrawl Search
+runs and returns each result with its page content as Markdown. Any failure
+falls back to the free path.
 """
 
 from __future__ import annotations
@@ -53,6 +55,13 @@ async def search(query: str, max_results: int = MAX_PAGES) -> str:
     elif provider == "keenable":
         try:
             result = await _keenable(query, max_results)
+            if result:
+                return result
+        except Exception:
+            pass  # fall through to free path
+    elif provider == "firecrawl":
+        try:
+            result = await _firecrawl(query, max_results)
             if result:
                 return result
         except Exception:
@@ -146,6 +155,46 @@ async def _keenable(query: str, max_results: int) -> str:
             continue
         title = (hit.get("title") or "").strip()
         parts.append(f"[{i}] {title} — {hit['url']}\n{body}")
+
+    return _truncate("\n\n".join(parts), OVERALL_CHAR_BUDGET)
+
+
+# ── Firecrawl (optional path) ─────────────────────────────────────────────────
+
+FIRECRAWL_SEARCH_URL = "https://api.firecrawl.dev/v2/search"
+
+
+async def _firecrawl(query: str, max_results: int) -> str:
+    """Firecrawl Search with page content as Markdown, in the same cited format."""
+    async with httpx.AsyncClient(timeout=20) as client:
+        r = await client.post(
+            FIRECRAWL_SEARCH_URL,
+            json={
+                "query": query[:500],
+                "limit": max_results,
+                "sources": ["web"],
+                "scrapeOptions": {"formats": [{"type": "markdown"}]},
+            },
+            headers={"Authorization": f"Bearer {cfg.firecrawl_api_key or ''}"},
+            # Keep the key on the API origin.
+            follow_redirects=False,
+        )
+        r.raise_for_status()
+        data = r.json().get("data") or {}
+
+    hits = data.get("web") if isinstance(data, dict) else None
+    parts: list[str] = []
+    for hit in hits or []:
+        if len(parts) >= max_results:
+            break
+        if not isinstance(hit, dict) or not hit.get("url"):
+            continue
+        body = (hit.get("markdown") or hit.get("description") or "").strip()
+        body = body[:PAGE_CHAR_BUDGET]
+        if not body:
+            continue
+        title = (hit.get("title") or "").strip()
+        parts.append(f"[{len(parts) + 1}] {title} — {hit['url']}\n{body}")
 
     return _truncate("\n\n".join(parts), OVERALL_CHAR_BUDGET)
 
