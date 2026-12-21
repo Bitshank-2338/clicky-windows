@@ -47,6 +47,9 @@ PROVIDERS = [
     ("KEENABLE_API_KEY",   "Keenable — web search (optional)",
      "https://keenable.ai",
      "Search index instead of scraping DuckDuckGo. Queries are logged by Keenable."),
+    ("FIRECRAWL_API_KEY",  "Firecrawl — web search (optional)",
+     "https://firecrawl.dev",
+     "Search results with page content as Markdown. Used when no Tavily or Keenable key is set."),
 ]
 
 # Adding one of these keys should also make Clicky start using that provider.
