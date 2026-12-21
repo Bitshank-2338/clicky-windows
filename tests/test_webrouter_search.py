@@ -93,6 +93,21 @@ def test_webrouter_search_fetches_pages_and_falls_back_to_snippet(monkeypatch):
     assert "No url" not in out
 
 
+def test_webrouter_cites_only_http_links(monkeypatch):
+    monkeypatch.setattr(cfg, "search_provider_choice", "webrouter")
+    _fake_web_router(monkeypatch, results=[
+        _hit("Not http", "ftp://one.example/file", "ftp snippet"),
+        _hit("Script", "javascript:alert(1)", "script snippet"),
+        _hit("Web", "https://two.example/", "web snippet"),
+    ])
+    _patch_client(monkeypatch, lambda request: httpx.Response(404))
+    out = asyncio.run(web_search.search("q", max_results=3))
+
+    # Non-http(s) links are dropped, even though their snippet could stand in for the page.
+    assert "ftp" not in out and "Script" not in out
+    assert "[1] Web — https://two.example/\nweb snippet" in out
+
+
 @pytest.mark.parametrize("results, error", [
     ([], None),                                  # empty result
     (None, RuntimeError("all providers failed")),  # provider failure

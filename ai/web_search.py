@@ -175,7 +175,7 @@ def _webrouter_hits(query: str, max_results: int) -> list[dict]:
     return [
         {"title": r.title or "", "url": r.url, "snippet": r.description or ""}
         for r in response.results
-        if r.url
+        if (r.url or "").lower().startswith(("http://", "https://"))
     ][:max_results]
 
 
