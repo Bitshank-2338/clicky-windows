@@ -47,6 +47,9 @@ PROVIDERS = [
     ("KEENABLE_API_KEY",   "Keenable — web search (optional)",
      "https://keenable.ai",
      "Search index instead of scraping DuckDuckGo. Queries are logged by Keenable."),
+    ("SEARCHAPI_API_KEY",  "SearchApi — web search (optional)",
+     "https://www.searchapi.io",
+     "Google results instead of scraping DuckDuckGo. Queries are sent to SearchApi."),
 ]
 
 # Adding one of these keys should also make Clicky start using that provider.
