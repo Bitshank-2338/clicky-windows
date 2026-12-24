@@ -10,7 +10,8 @@ Strategy (free path, no API key required):
 If TAVILY_API_KEY is set, Tavily's deep-search is used instead (higher
 signal-to-noise, faster, cleaner summaries). If only KEENABLE_API_KEY is
 set, Keenable search replaces the DuckDuckGo step and the same page fetch
-runs on its result URLs. Any failure falls back to the free path.
+runs on its result URLs. With only SEARCHAPI_API_KEY set, SearchApi (Google
+results) takes that place. Any failure falls back to the free path.
 """
 
 from __future__ import annotations
@@ -53,6 +54,13 @@ async def search(query: str, max_results: int = MAX_PAGES) -> str:
     elif provider == "keenable":
         try:
             result = await _keenable(query, max_results)
+            if result:
+                return result
+        except Exception:
+            pass  # fall through to free path
+    elif provider == "searchapi":
+        try:
+            result = await _searchapi(query, max_results)
             if result:
                 return result
         except Exception:
@@ -148,6 +156,69 @@ async def _keenable(query: str, max_results: int) -> str:
         parts.append(f"[{i}] {title} — {hit['url']}\n{body}")
 
     return _truncate("\n\n".join(parts), OVERALL_CHAR_BUDGET)
+
+
+# ── SearchApi (optional path) ─────────────────────────────────────────────────
+
+SEARCHAPI_SEARCH_URL = "https://www.searchapi.io/api/v1/search"
+GOOGLE_REDIRECT_PREFIX = "https://www.google.com/goto?"
+
+
+async def _searchapi(query: str, max_results: int) -> str:
+    """Google results from SearchApi, then the same page fetch as the free path.
+
+    Google returns some results as redirect links. Fetching those tends to give
+    a Google verification page, so they use the snippet and show their site.
+    """
+    async with httpx.AsyncClient(
+        timeout=FETCH_TIMEOUT,
+        headers={"User-Agent": USER_AGENT},
+        follow_redirects=True,
+    ) as client:
+        r = await client.get(
+            SEARCHAPI_SEARCH_URL,
+            # US English, like the DuckDuckGo search
+            params={"engine": "google", "q": query, "gl": "us", "hl": "en"},
+            headers={"Authorization": f"Bearer {cfg.searchapi_api_key or ''}"},
+            # Keep the key on the API origin. Only public page GETs may redirect.
+            follow_redirects=False,
+            timeout=12,
+        )
+        r.raise_for_status()
+        data = r.json()
+        # A 200 can still carry a failed search.
+        if data.get("error") or data["search_metadata"]["status"] != "Success":
+            return ""
+        hits = [
+            h for h in (data.get("organic_results") or [])
+            if isinstance(h, dict) and h.get("link")
+        ][:max_results]
+        if not hits:
+            return ""
+        pages = await asyncio.gather(
+            *[_searchapi_page(client, h["link"]) for h in hits],
+            return_exceptions=True,
+        )
+
+    parts: list[str] = []
+    for hit, page in zip(hits, pages):
+        body = "" if isinstance(page, Exception) else (page or "")
+        body = (body.strip() or (hit.get("snippet") or "").strip())[:PAGE_CHAR_BUDGET]
+        if not body:
+            continue
+        title = (hit.get("title") or "").strip()
+        site = (hit.get("domain") or hit.get("source") or "").removeprefix("www.")
+        if site and hit["link"].startswith(GOOGLE_REDIRECT_PREFIX):
+            title = f"{title} ({site})"
+        parts.append(f"[{len(parts) + 1}] {title} — {hit['link']}\n{body}")
+
+    return _truncate("\n\n".join(parts), OVERALL_CHAR_BUDGET)
+
+
+async def _searchapi_page(client: httpx.AsyncClient, url: str) -> str:
+    if url.startswith(GOOGLE_REDIRECT_PREFIX):
+        return ""
+    return await _fetch_text(client, url)
 
 
 # ── Free deep search: DuckDuckGo HTML + page fetch ────────────────────────────
